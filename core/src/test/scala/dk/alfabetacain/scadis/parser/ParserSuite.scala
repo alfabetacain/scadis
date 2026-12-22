@@ -3,12 +3,13 @@ package dk.alfabetacain.scadis.parser
 import cats.effect.IO
 import org.scalacheck.Gen
 import scodec.bits.BitVector
-import weaver._
-import weaver.scalacheck._
 
 import java.nio.charset.StandardCharsets
+import munit.CatsEffectSuite
+import munit.ScalaCheckEffectSuite
+import org.scalacheck.effect.PropF
 
-object ParserSuite extends SimpleIOSuite with Checkers {
+class ParserSuite extends CatsEffectSuite with ScalaCheckEffectSuite {
 
   private lazy val rStringGen     = Gen.alphaNumStr.map(Value.RString.apply)
   private lazy val rBulkStringGen = Gen.alphaNumStr.map(s => Value.RBulkString(s.getBytes(StandardCharsets.US_ASCII)))
@@ -41,11 +42,11 @@ object ParserSuite extends SimpleIOSuite with Checkers {
 
     }
 
-  private def testEncodeDecode(input: Value): F[Expectations] = {
+  private def testEncodeDecode(input: Value): IO[Unit] = {
     for {
       encoded <- IO.fromTry(Value.combined.encode(input).toTry)
       decoded <- IO.fromTry(Value.combined.decode(encoded).toTry)
-    } yield expect.eql(input, decoded.value)
+    } yield assertEquals(input, decoded.value)
   }
 
   test("can encode/decode bulk string null") {
@@ -55,10 +56,10 @@ object ParserSuite extends SimpleIOSuite with Checkers {
   test("can decode array null") {
     for {
       decoded <- IO.fromTry(Value.combined.decode(BitVector("*-1\r\n".getBytes(StandardCharsets.US_ASCII))).toTry)
-    } yield expect(decoded.value == Value.RNull)
+    } yield assertEquals(decoded.value, Value.RNull)
   }
 
   test("can encode/decode value") {
-    forall(rValueGen(2))(testEncodeDecode)
+    PropF.forAllF(rValueGen(2))(testEncodeDecode)
   }
 }

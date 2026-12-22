@@ -2,27 +2,26 @@ package dk.alfabetacain.scadis
 
 import cats.effect.IO
 import cats.effect.kernel.Resource
-import cats.syntax.all._
-import com.comcast.ip4s._
+import cats.syntax.all.*
+import com.comcast.ip4s.*
 import dk.alfabetacain.scadis.codec.Codec
-import org.typelevel.log4cats.slf4j.Slf4jFactory
-import weaver._
+import munit.CatsEffectSuite
+import org.typelevel.log4cats.Logger
+import org.typelevel.log4cats.slf4j.Slf4jLogger
 
 import java.util.UUID
 import scala.annotation.nowarn
 
-object ClusterSuite extends IOSuite {
+class ClusterSuite extends CatsEffectSuite {
 
-  override type Res = RedisClusterContainer
+  private val redisFixture = ResourceSuiteLocalFixture("redis", RedisClusterContainer.make())
 
-  override def sharedResource: Resource[IO, Res] = {
-    RedisClusterContainer.make()
-  }
+  override def munitFixtures = List(redisFixture)
 
   @nowarn("msg=private default argument")
   private def randomStr(prefix: String = ""): String = prefix + "-" + UUID.randomUUID().toString()
 
-  private implicit val loggerFactory = Slf4jFactory[IO]
+  private given Logger[IO] = Slf4jLogger.getLogger
 
   @nowarn("msg=private default argument")
   private def connection(
@@ -39,17 +38,18 @@ object ClusterSuite extends IOSuite {
     } yield connection
   }
 
-  test("get/set many times") { redis =>
+  test("get/set many times") {
+    val redis = redisFixture()
     connection(redis, false).use { client =>
       List.fill(100) {
         val key   = randomStr("key")
         val value = randomStr("value")
         for {
-          existing <- client.get(key)
-          _        <- client.set(key, value)
-          updated  <- client.get(key)
-        } yield expect(existing == None).and(expect(updated == Some(value)))
-      }.sequence.map(res => forEach(res)(identity))
+          _       <- assertIO(client.get(key), None)
+          _       <- client.set(key, value)
+          updated <- client.get(key)
+        } yield assertEquals(updated, Some(value))
+      }.sequence
     }
   }
 }

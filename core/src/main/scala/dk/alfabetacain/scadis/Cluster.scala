@@ -7,7 +7,7 @@ import cats.effect.kernel.Deferred
 import cats.effect.kernel.Ref
 import cats.effect.kernel.Resource
 import cats.effect.std.Supervisor
-import cats.syntax.all._
+import cats.syntax.all.*
 import com.comcast.ip4s.Host
 import com.comcast.ip4s.SocketAddress
 import dk.alfabetacain.scadis.Cluster.parseSlot
@@ -15,7 +15,7 @@ import dk.alfabetacain.scadis.Util.toBS
 import dk.alfabetacain.scadis.codec.Codec
 import dk.alfabetacain.scadis.parser.Value
 import fs2.io.net.Network
-import org.typelevel.log4cats.LoggerFactory
+import org.typelevel.log4cats.Logger
 
 trait Cluster[F[_]] {
   def refresh(background: Boolean): F[Unit]
@@ -24,7 +24,7 @@ trait Cluster[F[_]] {
   def getMasterConnections(): F[List[Connection[F]]]
 }
 
-class ClusterImpl[F[_]: Async: Parallel: LoggerFactory](
+class ClusterImpl[F[_]: Async: Parallel: Logger: Network](
     supervisor: Supervisor[F],
     connections: Ref[F, Map[SocketAddress[Host], F[Connection[F]]]],
     mainConnection: Connection[F],
@@ -33,7 +33,7 @@ class ClusterImpl[F[_]: Async: Parallel: LoggerFactory](
 
   override def refresh(background: Boolean): F[Unit] = {
     val refreshFiber = for {
-      actualValue <-
+      _ <-
         for {
           res <- mainConnection.send(
             NonEmptyList.of(
@@ -143,7 +143,7 @@ object Cluster {
     }
   }
 
-  def make[F[_]: Async: Parallel: LoggerFactory](mainAddress: SocketAddress[Host]) = {
+  def make[F[_]: Async: Parallel: Logger: Network](mainAddress: SocketAddress[Host]) = {
     for {
       supervisor     <- Supervisor[F]
       connections    <- Resource.eval(Ref.of[F, Map[SocketAddress[Host], F[Connection[F]]]](Map.empty))

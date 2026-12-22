@@ -16,14 +16,24 @@ import java.nio.charset.StandardCharsets
 sealed trait Value
 
 object Value {
-  final case class RString(value: String)          extends Value
-  final case class RArray(value: List[Value])      extends Value
-  final case class RLong(value: Long)              extends Value
-  final case class RBulkString(value: Array[Byte]) extends Value
-  final case class RError(value: String)           extends Value
-  final case object RNull                          extends Value
+  final case class RString(value: String)     extends Value
+  final case class RArray(value: List[Value]) extends Value
+  final case class RLong(value: Long)         extends Value
 
-  implicit val eqValue: Eq[Value] = Eq.instance {
+  final case class RBulkString(value: Array[Byte]) extends Value {
+
+    override def equals(that: Any): Boolean = {
+      that match {
+        case thatBS: RBulkString =>
+          value.toList == thatBS.value.toList
+        case _ => false
+      }
+    }
+  }
+  final case class RError(value: String) extends Value
+  case object RNull                      extends Value
+
+  given eqValue: Eq[Value] = Eq.instance {
     case (Value.RNull, Value.RNull)                              => true
     case (Value.RString(leftString), Value.RString(rightString)) => Eq[String].eqv(leftString, rightString)
     case (Value.RLong(leftNumber), Value.RLong(rightNumber))     => Eq[Long].eqv(leftNumber, rightNumber)
@@ -35,14 +45,14 @@ object Value {
     case _ => false
   }
 
-  implicit val showRString: Show[RString]         = Show.fromToString
-  implicit val showRLong: Show[RLong]             = Show.fromToString
-  implicit val showRError: Show[RError]           = Show.fromToString
-  implicit val showRBulkString: Show[RBulkString] = Show.show(bs => "RBulkString(" + ByteVector(bs.value).toHex + ")")
+  given showRString: Show[RString]         = Show.fromToString
+  given showRLong: Show[RLong]             = Show.fromToString
+  given showRError: Show[RError]           = Show.fromToString
+  given showRBulkString: Show[RBulkString] = Show.show(bs => "RBulkString(" + ByteVector(bs.value).toHex + ")")
 
-  implicit lazy val showArray: Show[RArray] = Show.show(_.value.map(Show[Value].show).mkString("\n"))
+  given showArray: Show[RArray] = Show.show(_.value.map(Show[Value].show).mkString("\n"))
 
-  implicit lazy val showValue: Show[Value] = Show.show {
+  given showValue: Show[Value] = Show.show {
     case s: RString      => showRString.show(s)
     case bs: RBulkString => showRBulkString.show(bs)
     case number: RLong   => showRLong.show(number)
@@ -52,7 +62,7 @@ object Value {
   }
 
   object RString {
-    implicit val show = Show.fromToString[RString]
+    given Show[RString] = Show.fromToString[RString]
   }
 
   private val simpleStringMarker = BitVector("+".getBytes(StandardCharsets.US_ASCII))
@@ -140,21 +150,21 @@ object Value {
 
   lazy val combined: Codec[Value] = {
     codecs.choice(
-      simpleStringCodec.widen[Value](
+      simpleStringCodec.widen(
         x => x,
         {
           case s: RString => Attempt.successful(s)
           case other      => Attempt.failure(Err(s"Expected SimpleString, but got $other"))
         }
       ),
-      integerCodec.widen[Value](
+      integerCodec.widen(
         x => x,
         {
           case s: RLong => Attempt.successful(s)
           case other    => Attempt.failure(Err(s"Expected RESPInteger, but got $other"))
         }
       ),
-      bulkStringCodec.widen[Value](
+      bulkStringCodec.widen(
         x => x,
         {
           case s: RBulkString => Attempt.successful(s)
@@ -162,14 +172,14 @@ object Value {
 
         }
       ),
-      arrayCodec.widen[Value](
+      arrayCodec.widen(
         x => x,
         {
           case s: RArray => Attempt.successful(s)
           case other     => Attempt.failure(Err(s"Expected RESPArray, but got $other"))
         }
       ),
-      errorCodec.widen[Value](
+      errorCodec.widen(
         x => x,
         {
           case s: RError => Attempt.successful(s)

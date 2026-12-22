@@ -4,7 +4,7 @@ import cats.Parallel
 import cats.data.NonEmptyList
 import cats.effect.kernel.Async
 import cats.effect.kernel.Resource
-import cats.syntax.all._
+import cats.syntax.all.*
 import com.comcast.ip4s.Host
 import com.comcast.ip4s.SocketAddress
 import dk.alfabetacain.scadis.Client.KillClientFilter
@@ -14,7 +14,8 @@ import dk.alfabetacain.scadis.codec.Codec
 import dk.alfabetacain.scadis.codec.Decoder
 import dk.alfabetacain.scadis.codec.Encoder
 import dk.alfabetacain.scadis.parser.Value
-import org.typelevel.log4cats.LoggerFactory
+import fs2.io.net.Network
+import org.typelevel.log4cats.Logger
 
 import scala.util.Try
 
@@ -27,7 +28,7 @@ trait ClusterClient[F[_], I, O] {
   def raw(arguments: NonEmptyList[Value.RBulkString]): F[Value]
 }
 
-private[scadis] class ClusterClientImpl[F[_]: Async: Parallel: LoggerFactory, I, O](
+private[scadis] class ClusterClientImpl[F[_]: Async: Parallel: Logger, I, O](
     mainAddress: SocketAddress[Host],
     encoder: Encoder[I],
     decoder: Decoder[O],
@@ -176,7 +177,7 @@ object ClusterClient {
     } yield Slot(start.toInt, end.toInt, master, List.empty)
   }
 
-  def make[F[_]: Async: Parallel: LoggerFactory, I, O](
+  def make[F[_]: Async: Parallel: Logger: Network, I, O](
       address: SocketAddress[Host],
       config: Config,
       encoder: Encoder[I],

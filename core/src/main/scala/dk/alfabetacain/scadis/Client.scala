@@ -4,7 +4,7 @@ import cats.data.NonEmptyList
 import cats.effect.kernel.Async
 import cats.effect.kernel.Resource
 import cats.effect.kernel.Sync
-import cats.syntax.all._
+import cats.syntax.all.*
 import dk.alfabetacain.scadis.Client.KillClientFilter
 import dk.alfabetacain.scadis.Util.expect
 import dk.alfabetacain.scadis.Util.toBS
@@ -12,7 +12,7 @@ import dk.alfabetacain.scadis.codec.Decoder
 import dk.alfabetacain.scadis.codec.Encoder
 import dk.alfabetacain.scadis.parser.Value
 import fs2.io.net.Socket
-import org.typelevel.log4cats.LoggerFactory
+import org.typelevel.log4cats.Logger
 
 trait Client[F[_], I, O] {
   def get(key: I): F[Option[O]]
@@ -101,7 +101,7 @@ object Client {
     final case class Id(value: Long) extends KillClientFilter
   }
 
-  def make[F[_]: Async: LoggerFactory, I, O](
+  def make[F[_]: Async: Logger, I, O](
       connect: Resource[F, Socket[F]],
       config: Config,
       encoder: Encoder[I],

@@ -7,14 +7,14 @@ import cats.effect.IOApp
 import cats.effect.kernel.Async
 import cats.effect.kernel.Deferred
 import cats.effect.kernel.Resource
-import cats.syntax.all._
-import com.comcast.ip4s._
+import cats.syntax.all.*
+import com.comcast.ip4s.*
 import dk.alfabetacain.scadis.codec.Codec
 import dk.alfabetacain.scadis.parser.Value
 import fs2.io.net.Network
 import fs2.text
-import org.typelevel.log4cats.LoggerFactory
-import org.typelevel.log4cats.slf4j.Slf4jFactory
+import org.typelevel.log4cats.Logger
+import org.typelevel.log4cats.slf4j.Slf4jLogger
 
 import java.nio.charset.StandardCharsets
 import scala.util.Try
@@ -22,7 +22,7 @@ import scala.util.Try
 object Repl extends IOApp {
 
   override def run(args: List[String]): IO[ExitCode] = {
-    implicit val loggerFactory = Slf4jFactory[IO]
+    given Logger[IO] = Slf4jLogger.getLogger
     for {
       host <- IO.fromOption(Host.fromString(args.head))(new RuntimeException(s"Could not parse host: ${args.head}"))
       port <-
@@ -44,7 +44,7 @@ object Repl extends IOApp {
     }
   }
 
-  def make[F[_]: Async: LoggerFactory](host: Host, port: Port, autoReconnect: Boolean): F[Unit] = {
+  def make[F[_]: Async: Logger: Network](host: Host, port: Port, autoReconnect: Boolean): F[Unit] = {
 
     val conn = for {
       client <- Client.make(

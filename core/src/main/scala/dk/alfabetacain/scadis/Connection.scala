@@ -6,15 +6,17 @@ import cats.effect.kernel.Async
 import cats.effect.kernel.Deferred
 import cats.effect.kernel.Resource
 import cats.effect.std.Queue
-import cats.effect.syntax.all._
-import cats.syntax.all._
+import cats.effect.syntax.all.*
+import cats.syntax.all.*
 import dk.alfabetacain.scadis.parser.Value
 import fs2.Chunk
 import fs2.Stream
 import fs2.concurrent.Channel
 import fs2.interop.scodec.StreamDecoder
 import fs2.io.net.Socket
-import org.typelevel.log4cats.LoggerFactory
+import org.typelevel.log4cats.Logger
+
+import scala.concurrent.duration.*
 
 trait Connection[F[_]] {
   def send(input: NonEmptyList[Value.RBulkString]): F[Value]
@@ -22,11 +24,11 @@ trait Connection[F[_]] {
 
 object Connection {
 
-  class ConnectionClosedException() extends RuntimeException
+  final class ConnectionClosedException() extends RuntimeException
 
   final case class QueueItem[F[_]](cmd: Value.RArray, onComplete: Deferred[F, Either[Throwable, Value]])
 
-  def make[F[_]: Async: LoggerFactory](
+  def make[F[_]: Async: Logger](
       connect: Resource[F, Socket[F]],
       autoReconnect: Boolean = false
   ): Resource[F, Connection[F]] = {
@@ -42,7 +44,9 @@ object Connection {
           for {
             onComplete <- Deferred[F, Either[Throwable, Value]]
             sendResult <- channel.send(QueueItem(Value.RArray(input.toList), onComplete))
-            _ <- MonadThrow[F].fromEither(sendResult.leftMap(_ => new RuntimeException("channel already closed!")))
+            _ <- MonadThrow[F].fromEither(sendResult.leftMap(_ =>
+              new ConnectionClosedException()
+            ))
             maybeResult <- onComplete.get
             result      <- MonadThrow[F].fromEither(maybeResult)
           } yield result
@@ -107,14 +111,14 @@ object Connection {
       .drain
   }
 
-  private def runStreams[F[_]: Async: LoggerFactory](
+  private def runStreams[F[_]: Async: Logger](
       outstanding: Stream[F, QueueItem[F]],
       channel: Channel[F, QueueItem[F]],
       queue: Queue[F, QueueItem[F]],
       connect: Resource[F, Socket[F]],
       autoReconnect: Boolean,
   ): F[Unit] = {
-    val log = LoggerFactory[F].getLogger
+    val log = Logger[F]
     for {
       _ <- connect.use { socket =>
         val fibers = for {
@@ -139,8 +143,10 @@ object Connection {
         if (autoReconnect) {
           for {
             _           <- log.info(s"Reconnecting...")
+            _           <- log.info("Draining queue")
             outstanding <- drainQueue(queue)
-            _           <- runStreams(Stream(outstanding: _*), channel, queue, connect, autoReconnect)
+            _           <- log.info("Queue drained")
+            _           <- runStreams(Stream(outstanding*), channel, queue, connect, autoReconnect)
           } yield ()
         } else {
           Async[F].unit
