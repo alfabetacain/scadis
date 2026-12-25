@@ -91,28 +91,39 @@ class ClusterImpl[F[_]: Async: Parallel: Logger: Network](
 
   override def getConnectionFromAddress(address: SocketAddress[Host]): F[Connection[F]] = {
     for {
-      deferred <- Deferred[F, Connection[F]]
+      // Use Either in the Deferred so connection failures propagate to
+      // callers instead of hanging forever on deferred.get.
+      deferred <- Deferred[F, Either[Throwable, Connection[F]]]
       result <- connections.modify { map =>
         map.get(address) match {
-          case None => (map + (address -> deferred.get), Left(deferred))
+          case None =>
+            val effect = deferred.get.flatMap(Async[F].fromEither)
+            (map + (address -> effect), Left(deferred))
           case Some(value) =>
             (map, Right(value))
         }
       }
       connection <- result match {
-        case Left(_) =>
+        case Left(d) =>
           for {
-            fiber <- supervisor.supervise(Connection.make(
-              Network[F].connect(address),
-              autoReconnect,
-            ).use { client =>
-              for {
-                _ <- deferred.complete(client)
-                _ <- Async[F].never[Unit]
-              } yield ()
-            })
+            fiber <- supervisor.supervise(
+              Connection.make(
+                Network[F].connect(address),
+                autoReconnect,
+              ).use { client =>
+                d.complete(Right(client)).void *> Async[F].never[Unit]
+              }.handleErrorWith { err =>
+                // Connection creation failed. Complete the deferred with
+                // the error and remove the map entry so future calls retry.
+                for {
+                  _ <- d.complete(Left(err)).void
+                  _ <- connections.update(_ - address)
+                  _ <- connectionFibers.update(_ - address)
+                } yield ()
+              }
+            )
             _ <- connectionFibers.update(_ + (address -> fiber))
-            client <- deferred.get
+            client <- d.get.flatMap(Async[F].fromEither)
           } yield client
         case Right(value) => value
       }

@@ -32,19 +32,22 @@ private[scadis] class ClusterClientImpl[F[_]: Async, I, O](
     cluster: Cluster[F],
 ) extends ClusterClient[F, I, O] {
 
+  private val MaxRedirects = 5
+
   override def raw(
       arguments: NonEmptyList[Value.RBulkString],
   ): F[Value] = rawToAddress(arguments)
 
   private def rawToAddress(
       arguments: NonEmptyList[Value.RBulkString],
-      address: Option[SocketAddress[Host]] = None
+      address: Option[SocketAddress[Host]] = None,
+      redirectsLeft: Int = MaxRedirects
   ): F[Value] = {
     val usedAddress = address.getOrElse(mainAddress)
     for {
       someClient <- cluster.getConnectionFromAddress(usedAddress)
       sendResult <- someClient.send(arguments)
-      withRedirects <- handleMoved(sendResult, usedAddress, arguments)
+      withRedirects <- handleMoved(sendResult, usedAddress, arguments, redirectsLeft)
     } yield withRedirects
   }
 
@@ -88,17 +91,24 @@ private[scadis] class ClusterClientImpl[F[_]: Async, I, O](
   private def handleMoved(
       sendResult: Value,
       usedAddress: SocketAddress[Host],
-      arguments: NonEmptyList[Value.RBulkString]
+      arguments: NonEmptyList[Value.RBulkString],
+      redirectsLeft: Int
   ): F[Value] = {
     sendResult match {
-      case ClusterClient.MovedMatch(moved) =>
+      case ClusterClient.MovedMatch(moved) if redirectsLeft > 0 =>
         val newAddressString = s"${moved.host.getOrElse(usedAddress.host.toString())}:${moved.port}"
         Async[F].fromOption(
           SocketAddress.fromString(newAddressString),
           new IllegalStateException(
             s"Could not parse socket address from moved instruction. Instruction = $moved, attempted parsing '$newAddressString'"
           )
-        ).flatMap(newAddress => rawToAddress(arguments, Some(newAddress)))
+        ).flatMap(newAddress => rawToAddress(arguments, Some(newAddress), redirectsLeft - 1))
+      case ClusterClient.MovedMatch(moved) =>
+        Async[F].raiseError(
+          new IllegalStateException(
+            s"Too many MOVED redirects (max $MaxRedirects). Last redirect: $moved"
+          )
+        )
       case _ =>
         Async[F].pure(sendResult)
     }
