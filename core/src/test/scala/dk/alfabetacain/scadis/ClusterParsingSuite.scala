@@ -1,6 +1,6 @@
 package dk.alfabetacain.scadis
 
-import dk.alfabetacain.scadis.Cluster.{crc16, keyToSlot, parseNode, parseSlot}
+import dk.alfabetacain.scadis.Cluster.{crc16, keyToSlot, parseNode, parseSlot, Node, Slot, SlotMap}
 import dk.alfabetacain.scadis.ClusterClient.MovedMatch
 import dk.alfabetacain.scadis.parser.Value
 import munit.FunSuite
@@ -159,5 +159,55 @@ class ClusterParsingSuite extends FunSuite {
         assertEquals(node.port, 7000)
       case None => fail("Expected node to parse")
     }
+  }
+
+  // === SlotMap O(1) lookup ===
+
+  private val masterA = Node(com.comcast.ip4s.Host.fromString("127.0.0.1"), 7000, "master-a")
+  private val masterB = Node(com.comcast.ip4s.Host.fromString("127.0.0.1"), 7001, "master-b")
+
+  test("SlotMap: empty map returns None for all slots") {
+    val sm = SlotMap.empty
+    assertEquals(sm.masterForSlot(0), None)
+    assertEquals(sm.masterForSlot(8000), None)
+    assertEquals(sm.masterForSlot(16383), None)
+  }
+
+  test("SlotMap: maps slots within range to correct master") {
+    val slots = List(
+      Slot(0, 5460, masterA, List.empty),
+      Slot(5461, 10922, masterB, List.empty),
+      Slot(10923, 16383, masterA, List.empty)
+    )
+    val sm = SlotMap.fromSlots(slots)
+    assertEquals(sm.masterForSlot(0), Some(masterA))
+    assertEquals(sm.masterForSlot(5460), Some(masterA))
+    assertEquals(sm.masterForSlot(5461), Some(masterB))
+    assertEquals(sm.masterForSlot(10922), Some(masterB))
+    assertEquals(sm.masterForSlot(10923), Some(masterA))
+    assertEquals(sm.masterForSlot(16383), Some(masterA))
+  }
+
+  test("SlotMap: boundary slots are inclusive") {
+    val slots = List(Slot(100, 200, masterA, List.empty))
+    val sm = SlotMap.fromSlots(slots)
+    assertEquals(sm.masterForSlot(99), None)
+    assertEquals(sm.masterForSlot(100), Some(masterA))
+    assertEquals(sm.masterForSlot(200), Some(masterA))
+    assertEquals(sm.masterForSlot(201), None)
+  }
+
+  test("SlotMap: out-of-range slot numbers return None") {
+    val sm = SlotMap.fromSlots(List(Slot(0, 16383, masterA, List.empty)))
+    assertEquals(sm.masterForSlot(-1), None)
+    assertEquals(sm.masterForSlot(16384), None)
+  }
+
+  test("SlotMap: clamps slot ranges to valid bounds") {
+    val slots = List(Slot(-100, 50, masterA, List.empty))
+    val sm = SlotMap.fromSlots(slots)
+    assertEquals(sm.masterForSlot(0), Some(masterA))
+    assertEquals(sm.masterForSlot(50), Some(masterA))
+    assertEquals(sm.masterForSlot(51), None)
   }
 }

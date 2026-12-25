@@ -44,30 +44,72 @@ private[scadis] class ClusterClientImpl[F[_]: Async, I, O](
     for {
       someClient <- cluster.getConnectionFromAddress(usedAddress)
       sendResult <- someClient.send(arguments)
-      withRedirects <- sendResult match {
-        case ClusterClient.MovedMatch(moved) =>
-          val newAddressString = s"${moved.host.getOrElse(usedAddress.host.toString())}:${moved.port}"
-          val newAddressOpt =
-            SocketAddress.fromString(newAddressString)
-          Async[F].fromOption(
-            newAddressOpt,
-            new IllegalStateException(
-              s"Could not parse socket address from moved instruction. Instruction = $moved, attempted parsing '$newAddressString'"
-            )
-          )
-            .flatMap(newAddress => rawToAddress(arguments, Some(newAddress)))
-
-        case _ =>
-          Async[F].pure(sendResult)
-      }
+      withRedirects <- handleMoved(sendResult, usedAddress, arguments)
     } yield withRedirects
+  }
+
+  /**
+   * Routes a command to the node responsible for the key's hash slot.
+   * Falls back to MOVED redirects if the slot map is stale, and to
+   * mainAddress-based routing if the cluster is still converging
+   * (CLUSTERDOWN) or the slot map has no entry for this slot.
+   */
+  private def rawToSlot(
+      arguments: NonEmptyList[Value.RBulkString],
+      key: Value.RBulkString
+  ): F[Value] = {
+    val slot = Cluster.keyToSlot(key.value)
+    for {
+      result <- cluster.getConnectionFromHash(slot).attempt
+      value <- result match {
+        case Left(_) =>
+          // Slot map has no entry — fall back to mainAddress + MOVED
+          rawToAddress(arguments)
+        case Right(someClient) =>
+          for {
+            sendResult <- someClient.send(arguments)
+            finalResult <- sendResult match {
+              case ClusterClient.MovedMatch(moved) =>
+                val newAddressString = s"${moved.host.getOrElse(mainAddress.host.toString())}:${moved.port}"
+                Async[F].fromOption(
+                  SocketAddress.fromString(newAddressString),
+                  new IllegalStateException(s"Could not parse MOVED: $moved")
+                ).flatMap(newAddress => rawToAddress(arguments, Some(newAddress)))
+              case Value.RError(msg) if msg.contains("CLUSTERDOWN") =>
+                // Cluster still converging — fall back to mainAddress + MOVED
+                rawToAddress(arguments)
+              case _ => Async[F].pure(sendResult)
+            }
+          } yield finalResult
+      }
+    } yield value
+  }
+
+  private def handleMoved(
+      sendResult: Value,
+      usedAddress: SocketAddress[Host],
+      arguments: NonEmptyList[Value.RBulkString]
+  ): F[Value] = {
+    sendResult match {
+      case ClusterClient.MovedMatch(moved) =>
+        val newAddressString = s"${moved.host.getOrElse(usedAddress.host.toString())}:${moved.port}"
+        Async[F].fromOption(
+          SocketAddress.fromString(newAddressString),
+          new IllegalStateException(
+            s"Could not parse socket address from moved instruction. Instruction = $moved, attempted parsing '$newAddressString'"
+          )
+        ).flatMap(newAddress => rawToAddress(arguments, Some(newAddress)))
+      case _ =>
+        Async[F].pure(sendResult)
+    }
   }
 
   private def encode(input: I): Value.RBulkString = encoder.encode(input)
 
   override def get(key: I): F[Option[O]] = {
+    val encodedKey = encode(key)
     expect(
-      raw(NonEmptyList.of(toBS("GET"), encode(key))),
+      rawToSlot(NonEmptyList.of(toBS("GET"), encodedKey), encodedKey),
       {
         case Value.RNull               => Option.empty
         case result: Value.RBulkString => decoder.decode(result).toOption
@@ -76,8 +118,9 @@ private[scadis] class ClusterClientImpl[F[_]: Async, I, O](
   }
 
   override def set(key: I, value: I): F[Boolean] = {
+    val encodedKey = encode(key)
     expect(
-      raw(NonEmptyList.of(toBS("SET"), encode(key), encode(value))),
+      rawToSlot(NonEmptyList.of(toBS("SET"), encodedKey, encode(value)), encodedKey),
       {
         case simple: Value.RString => simple.value == "OK"
       }
