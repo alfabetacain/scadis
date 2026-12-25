@@ -14,7 +14,7 @@ import org.typelevel.log4cats.slf4j.Slf4jLogger
 import java.util.UUID
 import scala.concurrent.duration.*
 
-class ConnectionRefSuite extends CatsEffectSuite {
+class ConnectionSuite extends CatsEffectSuite {
 
   private val redisFixture = ResourceSuiteLocalFixture("redis", RedisContainer.make())
 
@@ -33,7 +33,7 @@ class ConnectionRefSuite extends CatsEffectSuite {
       host"localhost",
       Port.fromString(redis.getRedisPort().toString).get
     )
-    ConnectionRef.make[IO](
+    Connection.make[IO](
       Network[IO].connect(address),
       autoReconnect,
       maxPending

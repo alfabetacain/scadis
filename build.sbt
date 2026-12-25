@@ -41,6 +41,7 @@ lazy val core = (project in file("core"))
       "org.scalameta"     %% "munit-scalacheck"   % "1.3.1"    % Test,
       "org.typelevel"     %% "munit-cats-effect"  % "2.2.1"    % Test,
       "org.typelevel" %% "scalacheck-effect-munit" % "2.1.0" % Test,
+      "org.typelevel" %% "cats-effect-testkit"  % catsEffect  % Test,
     ),
   )
 
@@ -55,8 +56,23 @@ lazy val repl = (project in file("repl"))
     ),
   ).dependsOn(core)
 
+lazy val benchmarks = (project in file("benchmarks"))
+  .settings(commonSettings)
+  .settings(
+    name := "scadis-benchmarks",
+    fork := true,
+    libraryDependencies ++= Seq(
+      "org.typelevel" %% "cats-effect"        % catsEffect,
+      "org.typelevel" %% "log4cats-slf4j"     % log4cats,
+      "ch.qos.logback" % "logback-classic"    % logback,
+      "org.testcontainers" % "testcontainers" % "2.0.5",
+    ),
+  )
+  .enablePlugins(JmhPlugin)
+  .dependsOn(core)
+
 lazy val root = (project in file("."))
-  .aggregate(core, repl)
+  .aggregate(core, repl, benchmarks)
   .settings(
     name               := "scadis",
     crossScalaVersions := Nil,

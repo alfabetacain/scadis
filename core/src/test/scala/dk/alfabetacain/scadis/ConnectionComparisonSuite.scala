@@ -14,12 +14,11 @@ import org.typelevel.log4cats.slf4j.Slf4jLogger
 import java.util.UUID
 
 /**
- * Runs identical scenarios against all three Connection implementations
+ * Runs identical scenarios against both Connection implementations
  * to verify they produce the same results.
  *
- * ConnectionSimple  — fresh TCP connection per send, no pipelining (reference)
- * ConnectionRef     — single Ref, pipelining, reconnect support
- * Connection        — Channel + Queue, pipelining, reconnect support (original)
+ * ConnectionSimple — fresh TCP connection per send, no pipelining (reference)
+ * Connection       — single Ref, pipelining, reconnect support (production)
  */
 class ConnectionComparisonSuite extends CatsEffectSuite {
 
@@ -32,7 +31,7 @@ class ConnectionComparisonSuite extends CatsEffectSuite {
   private def randomStr(prefix: String): String = prefix + "-" + UUID.randomUUID().toString()
 
   private enum Impl {
-    case Simple, Ref, Original
+    case Simple, Default
   }
 
   private def makeClient(redis: RedisContainer, impl: Impl): Resource[IO, Client[IO, String, String]] = {
@@ -42,16 +41,15 @@ class ConnectionComparisonSuite extends CatsEffectSuite {
     )
     val connect = Network[IO].connect(address)
     val connResource = impl match {
-      case Impl.Simple   => ConnectionSimple.make[IO](connect)
-      case Impl.Ref      => ConnectionRef.make[IO](connect, autoReconnect = false)
-      case Impl.Original => Connection.make[IO](connect, autoReconnect = false)
+      case Impl.Simple  => ConnectionSimple.make[IO](connect)
+      case Impl.Default => Connection.make[IO](connect, autoReconnect = false)
     }
     connResource.map { conn =>
       new ClientImpl[IO, String, String](conn, Codec.utf8Codec, Codec.utf8Codec)
     }
   }
 
-  // Run the same scenario (with pre-generated data) against all three
+  // Run the same scenario (with pre-generated data) against both
   // implementations and verify identical results.
   private def compareAll[A](scenario: Client[IO, String, String] => IO[A]): IO[Unit] = {
     val redis = redisFixture()

@@ -17,7 +17,7 @@ import fs2.io.net.Socket
  * no background fibers, no reconnect logic.
  *
  * Serves as a baseline for comparison testing: if this version works but
- * ConnectionRef or Connection doesn't, the bug is in their concurrency
+ * Connection doesn't, the bug is in its concurrency
  * machinery, not in the protocol handling.
  *
  * Tradeoff: TCP handshake overhead per command. Not for production use.

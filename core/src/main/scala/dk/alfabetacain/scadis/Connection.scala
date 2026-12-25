@@ -1,17 +1,17 @@
 package dk.alfabetacain.scadis
 
 import cats.MonadThrow
+import cats.data.Chain
 import cats.data.NonEmptyList
 import cats.effect.kernel.Async
 import cats.effect.kernel.Deferred
+import cats.effect.kernel.Ref
 import cats.effect.kernel.Resource
-import cats.effect.std.Queue
+import cats.effect.std.Semaphore
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import dk.alfabetacain.scadis.parser.Value
 import fs2.Chunk
-import fs2.Stream
-import fs2.concurrent.Channel
 import fs2.interop.scodec.StreamDecoder
 import fs2.io.net.Socket
 import org.typelevel.log4cats.Logger
@@ -20,135 +20,220 @@ trait Connection[F[_]] {
   def send(input: NonEmptyList[Value.RBulkString]): F[Value]
 }
 
+/**
+ * Connection implementation using a single Ref as the source of truth.
+ *
+ * All pending items live in one Ref from send() until their response arrives.
+ * There are no handoffs between structures, so cancellation cannot strand
+ * items in-flight between buffers.
+ *
+ * State model:
+ *   - `unsent`: items appended by send(), not yet written to the current socket
+ *   - `sent`:   items written to the current socket, awaiting responses
+ *
+ * On reconnect, `sent` is prepended back onto `unsent` so everything is re-sent.
+ * This gives at-least-once delivery: a cancellation between socket.write and the
+ * state update causes a duplicate on reconnect, never a loss.
+ */
 object Connection {
 
   final class ConnectionClosedException() extends RuntimeException
 
   final case class QueueItem[F[_]](cmd: Value.RArray, onComplete: Deferred[F, Either[Throwable, Value]])
 
+  private case class State[F[_]](
+      sent: Chain[QueueItem[F]],
+      unsent: Chain[QueueItem[F]],
+      closed: Boolean
+  )
+
   def make[F[_]: Async: Logger](
       connect: Resource[F, Socket[F]],
-      autoReconnect: Boolean = false
+      autoReconnect: Boolean = false,
+      maxPending: Int = 10
   ): Resource[F, Connection[F]] = {
     for {
-      channel <- Resource.eval(Channel.bounded[F, QueueItem[F]](10))
-      queue   <- Resource.eval(Queue.bounded[F, QueueItem[F]](10))
-      _ <- runStreams(Stream.empty, channel, queue, connect, autoReconnect).guarantee(shutdown[F](
-        channel,
-        queue
-      )).background
+      state <- Resource.eval(
+        Ref.of[F, State[F]](State(Chain.empty, Chain.empty, closed = false))
+      )
+      // Signaling: swapped on every state mutation. Writer waits on the current
+      // Deferred; send() completes the old one and swaps in a fresh one.
+      signal <- Resource.eval(
+        Deferred[F, Unit].flatMap(d => Ref.of[F, Deferred[F, Unit]](d))
+      )
+      backpressure <- Resource.eval(Semaphore[F](maxPending.toLong))
+      _ <- runStreams(state, signal, connect, autoReconnect)
+        .guarantee(shutdown(state))
+        .background
       conn = new Connection[F] {
         override def send(input: NonEmptyList[Value.RBulkString]): F[Value] = {
           for {
             onComplete <- Deferred[F, Either[Throwable, Value]]
-            sendResult <- channel.send(QueueItem(Value.RArray(input.toList), onComplete))
-            _ <- MonadThrow[F].fromEither(sendResult.leftMap(_ =>
-              new ConnectionClosedException()
-            ))
-            maybeResult <- onComplete.get
-            result      <- MonadThrow[F].fromEither(maybeResult)
+            item = QueueItem(Value.RArray(input.toList), onComplete)
+            // Semaphore.permit.use auto-releases the permit on ALL exit paths:
+            // cancellation, success, or error. This fixes the permit leak where
+            // cancelling a send parked on onComplete.get never released the permit.
+            result <- backpressure.permit.use { _ =>
+              for {
+                // Append + signal must be atomic w.r.t. cancellation.
+                // If signalChange were outside this region, a cancel delivered
+                // at region exit would skip it, stranding the item in `unsent`
+                // with the writer never woken (missed wakeup bug).
+                accepted <- Async[F].uncancelable { _ =>
+                  for {
+                    accepted <- state.modify { s =>
+                      if (s.closed) (s, false)
+                      else (s.copy(unsent = s.unsent :+ item), true)
+                    }
+                    _ <- if (accepted) signalChange(signal) else Async[F].unit
+                  } yield accepted
+                }
+                value <- if (accepted) {
+                  onComplete.get.flatMap(MonadThrow[F].fromEither)
+                } else {
+                  Async[F].raiseError(new ConnectionClosedException)
+                }
+              } yield value
+            }
           } yield result
         }
       }
-      _ <- Resource.onFinalize(shutdown(channel, queue))
+      _ <- Resource.onFinalize(shutdown(state))
     } yield conn
   }
 
-  private def shutdown[F[_]: Async](
-      channel: Channel[F, QueueItem[F]],
-      queue: Queue[F, QueueItem[F]]
+  /** Swap in a fresh Deferred and complete the old one, waking any waiters. */
+  private def signalChange[F[_]: Async](
+      signal: Ref[F, Deferred[F, Unit]]
   ): F[Unit] = {
     for {
-      _ <- channel.close
-      _ <- channel.closed
-      // drain the channel in case some items were in flight but not queued
-      channelItems <- channel.stream.compile.toList
-      queueItems   <- drainQueue(queue)
-      _ <-
-        (channelItems ++ queueItems).map { item =>
-          val errorResult = Left(new ConnectionClosedException)
-          for {
-            _ <- item.onComplete.complete(errorResult)
-          } yield ()
-        }.sequence
+      fresh <- Deferred[F, Unit]
+      old   <- signal.getAndSet(fresh)
+      _     <- old.complete(())
     } yield ()
   }
 
-  private def drainQueue[F[_]: Async, A](queue: Queue[F, A]): F[List[A]] = {
-    Stream.unfoldEval(queue)(_.tryTake.map(_.map((_, queue))))
-      .compile.toList
-  }
-
-  private def reader[F[_]: Async](
-      socket: Socket[F],
-      queue: Queue[F, QueueItem[F]],
-  ): F[Unit] = {
-    socket.reads.through(StreamDecoder.many(parser.Value.combined).toPipeByte).evalMap { response =>
-      for {
-        nextWaiting <- queue.take
-        _           <- nextWaiting.onComplete.complete(Right(response))
-      } yield ()
-    }.compile.drain
+  private def shutdown[F[_]: Async](state: Ref[F, State[F]]): F[Unit] = {
+    for {
+      remaining <- state.getAndSet(
+        State(Chain.empty, Chain.empty, closed = true)
+      )
+      _ <- (remaining.sent ++ remaining.unsent).toList.traverse_ { item =>
+        item.onComplete.complete(Left(new ConnectionClosedException)).void
+      }
+    } yield ()
   }
 
   private def writer[F[_]: Async](
-      outstanding: Stream[F, QueueItem[F]],
-      socket: Socket[F],
-      channel: Channel[F, QueueItem[F]],
-      queue: Queue[F, QueueItem[F]],
+      state: Ref[F, State[F]],
+      signal: Ref[F, Deferred[F, Unit]],
+      socket: Socket[F]
   ): F[Unit] = {
-    (outstanding ++ channel.stream)
-      .evalMap { case QueueItem(cmd, deferred) =>
-        for {
-          _ <- queue.offer(QueueItem(cmd, deferred))
-        } yield Value.combined.encode(cmd).toOption.get.toByteArray
+    def loop: F[Unit] = {
+      for {
+        currentSignal <- signal.get
+        maybeItem <- state.modify { s =>
+          s.unsent.uncons match {
+            case Some((head, tail)) =>
+              (s.copy(sent = s.sent :+ head, unsent = tail), Some(head))
+            case None =>
+              (s, None)
+          }
+        }
+        _ <- maybeItem match {
+          case Some(item) =>
+            // State mutation is done (uncancelable, atomic). The socket write
+            // is cancelable. If cancelled mid-write, the item sits in `sent`
+            // and gets moved back to `unsent` on reconnect.
+            Async[F].uncancelable { poll =>
+              poll(socket.write(Chunk.array(encode(item))))
+            }.attempt.flatMap {
+              case Right(_) => loop
+              case Left(e)  => Async[F].raiseError(e)
+            }
+          case None =>
+            // Nothing to write. Wait for a state change, then re-check.
+            currentSignal.get *> loop
+        }
+      } yield ()
+    }
+    loop
+  }
+
+  private def encode[F[_]](item: QueueItem[F]): Array[Byte] = {
+    Value.combined.encode(item.cmd).toOption.get.toByteArray
+  }
+
+  private def reader[F[_]: Async](
+      state: Ref[F, State[F]],
+      socket: Socket[F]
+  ): F[Unit] = {
+    socket.reads
+      .through(StreamDecoder.many(parser.Value.combined).toPipeByte)
+      .evalMap { response =>
+        // Pop + complete must be atomic w.r.t. cancellation. Both operations
+        // are fast (pure Ref modification + Deferred.complete), so the
+        // uncancelable region is short.
+        Async[F].uncancelable { _ =>
+          for {
+            maybeItem <- state.modify { s =>
+              s.sent.uncons match {
+                case Some((head, tail)) =>
+                  (s.copy(sent = tail), Some(head))
+                case None =>
+                  (s, None)
+              }
+            }
+            _ <- maybeItem match {
+              case Some(item) =>
+                item.onComplete.complete(Right(response)).void
+              case None =>
+                // Response with no matching request. Should not happen with
+                // a well-behaved Redis server. Log and continue.
+                Async[F].unit
+            }
+          } yield ()
+        }
       }
-      .flatMap(bytes => Stream.chunk(Chunk.array(bytes)))
-      .through(socket.writes)
       .compile
       .drain
   }
 
   private def runStreams[F[_]: Async: Logger](
-      outstanding: Stream[F, QueueItem[F]],
-      channel: Channel[F, QueueItem[F]],
-      queue: Queue[F, QueueItem[F]],
+      state: Ref[F, State[F]],
+      signal: Ref[F, Deferred[F, Unit]],
       connect: Resource[F, Socket[F]],
-      autoReconnect: Boolean,
+      autoReconnect: Boolean
   ): F[Unit] = {
     val log = Logger[F]
     for {
       _ <- connect.use { socket =>
         val fibers = for {
-          writerFiber <-
-            writer(
-              outstanding,
-              socket,
-              channel,
-              queue,
-            ).background
-          readerFiber <-
-            reader(socket, queue).background
+          writerFiber <- writer(state, signal, socket).background
+          readerFiber <- reader(state, socket).background
         } yield (readerFiber, writerFiber)
         fibers.use { case (readerFiber, writerFiber) =>
-          Async[F].race(
-            writerFiber.onError { err => log.error(err)("Writer exited with error") },
-            readerFiber.onError { err => log.error(err)("Reader exited with error") }
-          )
+          // Note: .background returns a join effect F[Outcome[...]], not a Fiber.
+          // The join returns Outcome.Errored as a value, never raises, so race
+          // completes on any outcome — reconnect works for both errors and EOF.
+          Async[F].race(writerFiber, readerFiber)
         }
       }
-      _ <-
-        if (autoReconnect) {
-          for {
-            _           <- log.info(s"Reconnecting...")
-            _           <- log.info("Draining queue")
-            outstanding <- drainQueue(queue)
-            _           <- log.info("Queue drained")
-            _           <- runStreams(Stream(outstanding*), channel, queue, connect, autoReconnect)
-          } yield ()
-        } else {
-          Async[F].unit
-        }
+      _ <- if (autoReconnect) {
+        for {
+          _ <- log.info("Reconnecting...")
+          // Move everything that was sent but not acknowledged back to unsent.
+          // These get re-written by the new writer fiber.
+          reclaimed <- state.modify { s =>
+            (s.copy(sent = Chain.empty, unsent = s.sent ++ s.unsent), s.sent.size)
+          }
+          _ <- log.info(s"Reclaimed $reclaimed in-flight items for re-send")
+          _ <- signalChange(signal)
+          _ <- runStreams(state, signal, connect, autoReconnect)
+        } yield ()
+      } else {
+        Async[F].unit
+      }
     } yield ()
   }
 }
