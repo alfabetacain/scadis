@@ -48,7 +48,7 @@ object Repl extends IOApp {
 
     val conn = for {
       client <- Client.make(
-        Network[F].client(SocketAddress(host, port)),
+        Network[F].connect(SocketAddress(host, port)),
         Client.Config(autoReconnect = autoReconnect),
         Codec.utf8Codec,
         Codec.utf8Codec,

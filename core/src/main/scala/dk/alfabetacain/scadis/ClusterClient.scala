@@ -28,11 +28,10 @@ trait ClusterClient[F[_], I, O] {
   def raw(arguments: NonEmptyList[Value.RBulkString]): F[Value]
 }
 
-private[scadis] class ClusterClientImpl[F[_]: Async: Parallel: Logger, I, O](
+private[scadis] class ClusterClientImpl[F[_]: Async, I, O](
     mainAddress: SocketAddress[Host],
     encoder: Encoder[I],
     decoder: Decoder[O],
-    config: ClusterClient.Config,
     cluster: Cluster[F],
 ) extends ClusterClient[F, I, O] {
 
@@ -184,9 +183,9 @@ object ClusterClient {
       decoder: Decoder[O]
   ): Resource[F, ClusterClient[F, I, O]] = {
     for {
-      cluster <- Cluster.make[F](address)
+      cluster <- Cluster.make[F](address, config.autoReconnect)
       clusterClient =
-        new ClusterClientImpl[F, I, O](address, encoder, decoder, config, cluster)
+        new ClusterClientImpl[F, I, O](address, encoder, decoder, cluster)
     } yield clusterClient
   }
 }

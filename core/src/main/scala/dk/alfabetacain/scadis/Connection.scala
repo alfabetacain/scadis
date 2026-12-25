@@ -16,8 +16,6 @@ import fs2.interop.scodec.StreamDecoder
 import fs2.io.net.Socket
 import org.typelevel.log4cats.Logger
 
-import scala.concurrent.duration.*
-
 trait Connection[F[_]] {
   def send(input: NonEmptyList[Value.RBulkString]): F[Value]
 }
@@ -35,7 +33,7 @@ object Connection {
     for {
       channel <- Resource.eval(Channel.bounded[F, QueueItem[F]](10))
       queue   <- Resource.eval(Queue.bounded[F, QueueItem[F]](10))
-      connectionFiber <- runStreams(Stream.empty, channel, queue, connect, autoReconnect).guarantee(shutdown[F](
+      _ <- runStreams(Stream.empty, channel, queue, connect, autoReconnect).guarantee(shutdown[F](
         channel,
         queue
       )).background

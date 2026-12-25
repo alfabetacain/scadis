@@ -134,7 +134,7 @@ object Value {
         bv => RBulkString(bv.toArray),
         bulk => ByteVector(bulk.value)
       )
-    )(_.value.size)
+    )(_ => ())
   }
 
   lazy val arrayCodec: Codec[RArray] = {

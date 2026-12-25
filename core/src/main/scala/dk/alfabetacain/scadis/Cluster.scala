@@ -29,6 +29,7 @@ class ClusterImpl[F[_]: Async: Parallel: Logger: Network](
     connections: Ref[F, Map[SocketAddress[Host], F[Connection[F]]]],
     mainConnection: Connection[F],
     mainAddress: SocketAddress[Host],
+    autoReconnect: Boolean,
 ) extends Cluster[F] {
 
   override def refresh(background: Boolean): F[Unit] = {
@@ -80,8 +81,8 @@ class ClusterImpl[F[_]: Async: Parallel: Logger: Network](
         case Left(_) =>
           for {
             _ <- supervisor.supervise(Connection.make(
-              Network[F].client(address),
-              true,
+              Network[F].connect(address),
+              autoReconnect,
             ).use { client =>
               for {
                 _ <- deferred.complete(client)
@@ -143,12 +144,12 @@ object Cluster {
     }
   }
 
-  def make[F[_]: Async: Parallel: Logger: Network](mainAddress: SocketAddress[Host]) = {
+  def make[F[_]: Async: Parallel: Logger: Network](mainAddress: SocketAddress[Host], autoReconnect: Boolean) = {
     for {
       supervisor     <- Supervisor[F]
       connections    <- Resource.eval(Ref.of[F, Map[SocketAddress[Host], F[Connection[F]]]](Map.empty))
-      mainConnection <- Connection.make[F](Network[F].client(mainAddress), true)
-      cluster = new ClusterImpl[F](supervisor, connections, mainConnection, mainAddress)
+      mainConnection <- Connection.make[F](Network[F].connect(mainAddress), autoReconnect)
+      cluster = new ClusterImpl[F](supervisor, connections, mainConnection, mainAddress, autoReconnect)
       _ <- Resource.eval(cluster.refresh(false))
     } yield cluster
   }
