@@ -59,7 +59,7 @@ class ClientSuite extends CatsEffectSuite {
     }
   }
 
-  test("Automatic reconnects".only) {
+  test("Automatic reconnects") {
     val redis = redisFixture()
     connection(redis, true).use { conn =>
       val key   = randomStr("key")
