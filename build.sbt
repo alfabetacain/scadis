@@ -14,6 +14,7 @@ lazy val catsEffect    = "3.7.1"
 lazy val logback       = "1.6.10"
 lazy val log4cats      = "2.8.0"
 lazy val munit         = "1.3.7"
+lazy val catsParse     = "1.1.0"
 
 lazy val commonSettings = Seq(
   crossScalaVersions := Seq(scala3),
@@ -28,6 +29,7 @@ lazy val core = (project in file("core"))
     name := "scadis-core",
     libraryDependencies ++= Seq(
       "org.scodec"        %% "scodec-core"        % "2.3.3",
+      "org.typelevel"     %% "cats-parse"         % catsParse,
       "co.fs2"            %% "fs2-core"           % fs2Version,
       "co.fs2"            %% "fs2-scodec"         % fs2Version,
       "co.fs2"            %% "fs2-io"             % fs2Version,

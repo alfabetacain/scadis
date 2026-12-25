@@ -10,14 +10,11 @@ import com.comcast.ip4s.SocketAddress
 import dk.alfabetacain.scadis.Client.KillClientFilter
 import dk.alfabetacain.scadis.Util.expect
 import dk.alfabetacain.scadis.Util.toBS
-import dk.alfabetacain.scadis.codec.Codec
 import dk.alfabetacain.scadis.codec.Decoder
 import dk.alfabetacain.scadis.codec.Encoder
 import dk.alfabetacain.scadis.parser.Value
 import fs2.io.net.Network
 import org.typelevel.log4cats.Logger
-
-import scala.util.Try
 
 trait ClusterClient[F[_], I, O] {
   def get(key: I): F[Option[O]]
@@ -129,51 +126,35 @@ object ClusterClient {
   private[scadis] final case class Moved(hash: Int, host: Option[String], port: Int)
 
   private[scadis] object MovedMatch {
-    private val movedRegex = """^MOVED (\d+) ([^:]*):(\d+)$""".r
+
+    import cats.parse.{Numbers, Parser}
+
+    /**
+     * Parses Redis MOVED errors: "MOVED <slot> <host>:<port>".
+     * The host may contain colons (IPv6), so we grab the full address
+     * and split on the last colon to separate host from port.
+     */
+    private val movedParser: Parser[Moved] = {
+      val prefix = Parser.string("MOVED ") *> Numbers.bigInt.map(_.toInt) <* Parser.char(' ')
+      (prefix ~ Parser.charsWhile(_ => true)).mapFilter { case (hash, addr) =>
+        val colonIdx = addr.lastIndexOf(':')
+        if (colonIdx < 0) None
+        else {
+          val host = addr.substring(0, colonIdx)
+          addr.substring(colonIdx + 1).toIntOption.map { port =>
+            Moved(hash, Option(host).filter(_.nonEmpty), port)
+          }
+        }
+      }
+    }
 
     def unapply(input: Value): Option[Moved] = {
       input match {
         case err: Value.RError =>
-          err.value match {
-            case movedRegex(hashOpt, hostOpt, portOpt) =>
-              for {
-                hash <- Try(hashOpt.toInt).toOption
-                host = Option(hostOpt).filter(_.nonEmpty)
-                port <- Try(portOpt.toInt).toOption
-              } yield Moved(hash, host, port)
-            case _ => None
-          }
-
+          movedParser.parse(err.value).toOption.map(_._2)
         case _ => None
       }
     }
-  }
-
-  final case class Node(host: Option[Host], port: Int, nodeId: String)
-  final case class Slot(start: Int, end: Int, master: Node, replicas: List[Node])
-
-  private[scadis] def parseNode(input: Value.RArray): Option[Node] = {
-    for {
-      hostEntry <-
-        input.value.headOption.collect { case bs: Value.RBulkString => bs }
-      host =
-        Codec.utf8Codec.decode(hostEntry).toOption.flatMap { h => Host.fromString(h) }
-      port <-
-        input.value.drop(1).headOption.collect { case l: Value.RLong => l.value.toInt }
-      nodeIdEntry <-
-        input.value.drop(2).headOption.collect { case bs: Value.RBulkString => bs }
-      nodeId <-
-        Codec.utf8Codec.decode(nodeIdEntry).toOption
-    } yield Node(host, port.toInt, nodeId)
-  }
-
-  private[scadis] def parseSlot(input: Value.RArray): Option[Slot] = {
-    for {
-      start       <- input.value.headOption.collect { case l: Value.RLong => l.value.toInt }
-      end         <- input.value.drop(1).headOption.collect { case l: Value.RLong => l.value.toInt }
-      masterEntry <- input.value.drop(2).headOption.collect { case arr: Value.RArray => arr }
-      master      <- parseNode(masterEntry)
-    } yield Slot(start.toInt, end.toInt, master, List.empty)
   }
 
   def make[F[_]: Async: Parallel: Logger: Network, I, O](

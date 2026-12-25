@@ -146,6 +146,35 @@ object Cluster {
   /** Redis Cluster divides the key space into 16384 hash slots. */
   final val HashSlotCount: Int = 16384
 
+  /**
+   * CRC-16/CCITT (polynomial 0x1021, init 0x0000) as used by Redis Cluster
+   * for mapping keys to hash slots. The slot is crc16(key) % 16384.
+   */
+  def crc16(bytes: Array[Byte]): Int = {
+    var crc = 0x0000
+    var i = 0
+    while (i < bytes.length) {
+      crc = crc ^ ((bytes(i) & 0xFF) << 8)
+      var bit = 0
+      while (bit < 8) {
+        if ((crc & 0x8000) != 0) {
+          crc = (crc << 1) ^ 0x1021
+        } else {
+          crc = crc << 1
+        }
+        crc = crc & 0xFFFF
+        bit += 1
+      }
+      i += 1
+    }
+    crc
+  }
+
+  /** Maps a key to its Redis Cluster hash slot (0-16383). */
+  def keyToSlot(key: Array[Byte]): Int = {
+    crc16(key) % HashSlotCount
+  }
+
   final case class Node(host: Option[Host], port: Int, nodeId: String)
   final case class Slot(start: Int, end: Int, master: Node, replicas: List[Node])
 
@@ -170,13 +199,20 @@ object Cluster {
 
   private[scadis] def parseSlot(input: Value.RArray): Option[Slot] = {
     input.value match {
-      case startEntry :: endEntry :: masterEntry :: _ =>
+      case startEntry :: endEntry :: masterEntry :: replicaEntries =>
         for {
           start       <- Option(startEntry).collect { case l: Value.RLong => l.value.toInt }
           end         <- Option(endEntry).collect { case l: Value.RLong => l.value.toInt }
           masterEntry <- Option(masterEntry).collect { case arr: Value.RArray => arr }
           master      <- parseNode(masterEntry)
-        } yield Slot(start.toInt, end.toInt, master, List.empty)
+        } yield {
+          // Replicas are best-effort: skip entries that don't parse rather
+          // than failing the entire slot.
+          val replicas = replicaEntries.mapFilter { entry =>
+            Option(entry).collect { case arr: Value.RArray => arr }.flatMap(parseNode)
+          }
+          Slot(start.toInt, end.toInt, master, replicas)
+        }
 
       case _ => None
     }
