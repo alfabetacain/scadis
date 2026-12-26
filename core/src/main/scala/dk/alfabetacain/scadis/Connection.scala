@@ -19,6 +19,16 @@ import org.typelevel.log4cats.Logger
 
 trait Connection[F[_]] {
   def send(input: NonEmptyList[Value.RBulkString]): F[Value]
+
+  /** Send a command with the ASKING flag prepended on the wire.
+    * Used for ASK redirects during slot migration: the target node doesn't
+    * yet consider itself the slot owner, so ASKING (a one-shot per-connection
+    * flag) must precede the command on the same socket.
+    *
+    * ASKING is a regular Redis command that returns +OK, so an asking item
+    * produces two responses on the wire. The reader skips the first one.
+    */
+  def sendAsking(input: NonEmptyList[Value.RBulkString]): F[Value]
 }
 
 /**
@@ -40,12 +50,27 @@ object Connection {
 
   final class ConnectionClosedException() extends RuntimeException
 
-  final case class QueueItem[F[_]](cmd: Value.RArray, onComplete: Deferred[F, Either[Throwable, Value]])
+  /** Pre-encoded ASKING command, prepended on the wire for asking items. */
+  private val AskingCmd: Value.RArray =
+    Value.RArray(List(Value.RBulkString("ASKING".getBytes("US-ASCII"))))
+
+  final case class QueueItem[F[_]](
+      cmd: Value.RArray,
+      onComplete: Deferred[F, Either[Throwable, Value]],
+      /** True if ASKING must be prepended before this command on the wire.
+        * Immutable — set at creation, never mutated. On reconnect the item
+        * is re-sent with ASKING prepended again (fresh socket needs it). */
+      asking: Boolean = false
+  )
 
   private case class State[F[_]](
       sent: Chain[QueueItem[F]],
       unsent: Chain[QueueItem[F]],
-      closed: Boolean
+      closed: Boolean,
+      /** True when the head of `sent` has asking=true and we have already
+        * consumed its ASKING +OK response. Reset whenever the head is popped
+        * or on reconnect. */
+      askingResponseSeen: Boolean = false
   )
 
   def make[F[_]: Async: Logger](
@@ -76,10 +101,10 @@ object Connection {
         .guarantee(shutdown(state))
         .background
       conn = new Connection[F] {
-        override def send(input: NonEmptyList[Value.RBulkString]): F[Value] = {
+        private def sendInternal(input: NonEmptyList[Value.RBulkString], asking: Boolean): F[Value] = {
           for {
             onComplete <- Deferred[F, Either[Throwable, Value]]
-            item = QueueItem(Value.RArray(input.toList), onComplete)
+            item = QueueItem(Value.RArray(input.toList), onComplete, asking)
             // Semaphore.permit.use auto-releases the permit on ALL exit paths:
             // cancellation, success, or error. This fixes the permit leak where
             // cancelling a send parked on onComplete.get never released the permit.
@@ -107,6 +132,12 @@ object Connection {
             }
           } yield result
         }
+
+        override def send(input: NonEmptyList[Value.RBulkString]): F[Value] =
+          sendInternal(input, asking = false)
+
+        override def sendAsking(input: NonEmptyList[Value.RBulkString]): F[Value] =
+          sendInternal(input, asking = true)
       }
       _ <- Resource.onFinalize(shutdown(state))
     } yield conn
@@ -155,8 +186,13 @@ object Connection {
             // State mutation is done (uncancelable, atomic). The socket write
             // is cancelable. If cancelled mid-write, the item sits in `sent`
             // and gets moved back to `unsent` on reconnect.
+            // For asking items, ASKING + command go out in a single write so
+            // no other fiber's command can interleave between them.
+            val bytes =
+              if (item.asking) encodeRaw(AskingCmd) ++ encode(item)
+              else encode(item)
             Async[F].uncancelable { poll =>
-              poll(socket.write(Chunk.array(encode(item))))
+              poll(socket.write(Chunk.array(bytes)))
             }.attempt.flatMap {
               case Right(_) => loop
               case Left(e)  => Async[F].raiseError(e)
@@ -174,6 +210,10 @@ object Connection {
     Value.combined.encode(item.cmd).toOption.get.toByteArray
   }
 
+  private def encodeRaw(cmd: Value.RArray): Array[Byte] = {
+    Value.combined.encode(cmd).toOption.get.toByteArray
+  }
+
   private def reader[F[_]: Async](
       state: Ref[F, State[F]],
       socket: Socket[F]
@@ -189,17 +229,27 @@ object Connection {
             maybeItem <- state.modify { s =>
               s.sent.uncons match {
                 case Some((head, tail)) =>
-                  (s.copy(sent = tail), Some(head))
+                  if (head.asking && !s.askingResponseSeen) {
+                    // First response for an asking item is ASKING's +OK.
+                    // Skip it — the item stays at the head of `sent`.
+                    // The next response will be the actual command result.
+                    (s.copy(askingResponseSeen = true), None)
+                  } else {
+                    // Normal response (or the second response for an asking
+                    // item). Complete the item and reset askingResponseSeen
+                    // for the next head.
+                    (s.copy(sent = tail, askingResponseSeen = false), Some(head))
+                  }
                 case None =>
-                  (s, None)
+                  // Response with no matching request. Should not happen with
+                  // a well-behaved Redis server. Log and continue.
+                  (s.copy(askingResponseSeen = false), None)
               }
             }
             _ <- maybeItem match {
               case Some(item) =>
                 item.onComplete.complete(Right(response)).void
               case None =>
-                // Response with no matching request. Should not happen with
-                // a well-behaved Redis server. Log and continue.
                 Async[F].unit
             }
           } yield ()
@@ -245,9 +295,16 @@ object Connection {
         for {
           _ <- log.info("Reconnecting...")
           // Move everything that was sent but not acknowledged back to unsent.
-          // These get re-written by the new writer fiber.
+          // These get re-written by the new writer fiber. Asking items get
+          // ASKING prepended again — the fresh socket needs its own ASKING.
+          // askingResponseSeen is reset since the new socket hasn't seen any
+          // ASKING responses yet.
           reclaimed <- state.modify { s =>
-            (s.copy(sent = Chain.empty, unsent = s.sent ++ s.unsent), s.sent.size)
+            (s.copy(
+              sent = Chain.empty,
+              unsent = s.sent ++ s.unsent,
+              askingResponseSeen = false
+            ), s.sent.size)
           }
           _ <- log.info(s"Reclaimed $reclaimed in-flight items for re-send")
           _ <- signalChange(signal)

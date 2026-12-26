@@ -93,6 +93,10 @@ private[scadis] class ClusterClientImpl[F[_]: Async, I, O](
                     SocketAddress.fromString(newAddressString),
                     new IllegalStateException(s"Could not parse MOVED: $moved")
                   ).flatMap(newAddress => rawToAddress(arguments, Some(newAddress)))
+                case ClusterClient.AskMatch(ask) =>
+                  // Temporary redirect during slot migration. Send with
+                  // ASKING flag to the target node. Slot map NOT updated.
+                  handleAsk(ask, arguments, mainAddress.host)
                 case Value.RError(msg) if msg.contains("CLUSTERDOWN") =>
                   // Cluster still converging — fall back to mainAddress + MOVED
                   rawToAddress(arguments)
@@ -101,6 +105,27 @@ private[scadis] class ClusterClientImpl[F[_]: Async, I, O](
           }
       }
     } yield value
+  }
+
+  /** Handle an ASK redirect: send the command to the target node with the
+    * ASKING flag prepended. ASK is temporary (slot migration) — the slot map
+    * is NOT updated. The connection's sendAsking prepends ASKING on the wire
+    * and the reader skips the ASKING +OK response.
+    */
+  private def handleAsk(
+      ask: ClusterClient.Moved,
+      arguments: NonEmptyList[Value.RBulkString],
+      fallbackHost: Host
+  ): F[Value] = {
+    val newAddressString = s"${ask.host.getOrElse(fallbackHost.toString)}:${ask.port}"
+    Async[F].fromOption(
+      SocketAddress.fromString(newAddressString),
+      new IllegalStateException(s"Could not parse ASK: $ask")
+    ).flatMap { newAddress =>
+      cluster.getConnectionFromAddress(newAddress).flatMap { conn =>
+        conn.sendAsking(arguments)
+      }
+    }
   }
 
   private def handleMoved(
@@ -124,6 +149,9 @@ private[scadis] class ClusterClientImpl[F[_]: Async, I, O](
             s"Too many MOVED redirects (max $MaxRedirects). Last redirect: $moved"
           )
         )
+      case ClusterClient.AskMatch(ask) =>
+        // Temporary redirect during slot migration. Send with ASKING flag.
+        handleAsk(ask, arguments, usedAddress.host)
       case Value.RError(msg) if msg.contains("CLUSTERDOWN") =>
         // Both the slot master and mainAddress returned CLUSTERDOWN.
         // Surface a clear error instead of letting it fall through to
@@ -227,6 +255,37 @@ object ClusterClient {
       input match {
         case err: Value.RError =>
           movedParser.parse(err.value).toOption.map(_._2)
+        case _ => None
+      }
+    }
+  }
+
+  private[scadis] object AskMatch {
+
+    import cats.parse.{Numbers, Parser}
+
+    /**
+     * Parses Redis ASK errors: "ASK <slot> <host>:<port>".
+     * Same format as MOVED — the host may contain colons (IPv6).
+     */
+    private val askParser: Parser[Moved] = {
+      val prefix = Parser.string("ASK ") *> Numbers.bigInt.map(_.toInt) <* Parser.char(' ')
+      (prefix ~ Parser.charsWhile(_ => true)).mapFilter { case (hash, addr) =>
+        val colonIdx = addr.lastIndexOf(':')
+        if (colonIdx < 0) None
+        else {
+          val host = addr.substring(0, colonIdx)
+          addr.substring(colonIdx + 1).toIntOption.map { port =>
+            Moved(hash, Option(host).filter(_.nonEmpty), port)
+          }
+        }
+      }
+    }
+
+    def unapply(input: Value): Option[Moved] = {
+      input match {
+        case err: Value.RError =>
+          askParser.parse(err.value).toOption.map(_._2)
         case _ => None
       }
     }

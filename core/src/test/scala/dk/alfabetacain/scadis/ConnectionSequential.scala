@@ -50,7 +50,13 @@ object ConnectionSequential {
       conn = new Connection[F] {
         override def send(input: NonEmptyList[Value.RBulkString]): F[Value] = {
           mutex.permit.use { _ =>
-            sendLocked(input, state, connect, autoReconnect, isRetry = false)
+            sendLocked(input, state, connect, autoReconnect, isRetry = false, asking = false)
+          }
+        }
+
+        override def sendAsking(input: NonEmptyList[Value.RBulkString]): F[Value] = {
+          mutex.permit.use { _ =>
+            sendLocked(input, state, connect, autoReconnect, isRetry = false, asking = true)
           }
         }
       }
@@ -68,11 +74,12 @@ object ConnectionSequential {
       state: Ref[F, Option[ConnState[F]]],
       connect: Resource[F, Socket[F]],
       autoReconnect: Boolean,
-      isRetry: Boolean
+      isRetry: Boolean,
+      asking: Boolean
   ): F[Value] = {
     for {
       cs <- getOrConnect(state, connect)
-      result <- writeAndRead(state, cs, input).attempt
+      result <- writeAndRead(state, cs, input, asking).attempt
       value <- result match {
         case Right(v) => Async[F].pure(v)
         case Left(e) =>
@@ -80,7 +87,7 @@ object ConnectionSequential {
             _ <- cs.release.handleErrorWith(_ => Async[F].unit)
             _ <- state.set(None)
             r <- if (autoReconnect && !isRetry) {
-              sendLocked(input, state, connect, autoReconnect, isRetry = true)
+              sendLocked(input, state, connect, autoReconnect, isRetry = true, asking)
             } else {
               Async[F].raiseError(e)
             }
@@ -109,21 +116,45 @@ object ConnectionSequential {
   private def writeAndRead[F[_]: Async](
       state: Ref[F, Option[ConnState[F]]],
       cs: ConnState[F],
-      input: NonEmptyList[Value.RBulkString]
+      input: NonEmptyList[Value.RBulkString],
+      asking: Boolean
   ): F[Value] = {
     for {
-      bytes <- Async[F].fromOption(
+      cmdBytes <- Async[F].fromOption(
         Value.combined.encode(Value.RArray(input.toList)).toOption,
         new IllegalArgumentException("Could not encode command")
       )
-      _ <- cs.socket.write(Chunk.array(bytes.toByteArray))
-      // Pull one decoded value and save the remaining stream back to the
+      bytes <- if (asking) {
+        Async[F].fromOption(
+          Value.combined.encode(Value.RArray(List(Value.RBulkString("ASKING".getBytes("US-ASCII"))))).toOption,
+          new IllegalArgumentException("Could not encode ASKING")
+        ).map(askingBytes => askingBytes.toByteArray ++ cmdBytes.toByteArray)
+      } else {
+        Async[F].pure(cmdBytes.toByteArray)
+      }
+      _ <- cs.socket.write(Chunk.array(bytes))
+      // For asking: read and discard the ASKING +OK, then read the actual response.
+      // For normal: read one response.
+      // Pull decoded value(s) and save the remaining stream back to the
       // state so the next send continues from the correct position.
-      result <- cs.decoder.pull.uncons1.flatMap {
-        case Some((value, remaining)) => Pull.output1((value, remaining))
-        case None =>
-          Pull.raiseError(new ConnectionClosedException())
-      }.stream.compile.lastOrError
+      result <- {
+        val pulls = if (asking) {
+          cs.decoder.pull.uncons1.flatMap {
+            case Some((_, afterAsking)) =>
+              afterAsking.pull.uncons1.flatMap {
+                case Some((value, remaining)) => Pull.output1((value, remaining))
+                case None => Pull.raiseError(new ConnectionClosedException())
+              }
+            case None => Pull.raiseError(new ConnectionClosedException())
+          }
+        } else {
+          cs.decoder.pull.uncons1.flatMap {
+            case Some((value, remaining)) => Pull.output1((value, remaining))
+            case None => Pull.raiseError(new ConnectionClosedException())
+          }
+        }
+        pulls.stream.compile.lastOrError
+      }
       (value, remaining) = result
       _ <- state.set(Some(cs.copy(decoder = remaining)))
     } yield value

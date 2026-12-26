@@ -103,6 +103,9 @@ final class ScriptedMainConnection(
       case Right(v) => IO.pure(v)
       case Left(e)  => IO.raiseError(e)
     }
+
+  override def sendAsking(input: NonEmptyList[Value.RBulkString]): IO[Value] =
+    send(input)  // scripted — no real ASKING on the wire
 }
 
 object ScriptedMainConnection {
