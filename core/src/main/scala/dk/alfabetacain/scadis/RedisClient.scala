@@ -125,6 +125,9 @@ trait RedisClient[F[_], I, O] {
   /** Basic LPOP without the optional count — pops a single element. */
   def lPop(key: I): F[Option[O]]
 
+  /** LPOP with count — pops up to `count` elements, returns them as a list. */
+  def lPopCount(key: I, count: Long): F[List[O]]
+
   def lPush(key: I, element: I): F[Long]
   def lPushX(key: I, element: I): F[Long]
   def lRange(key: I, start: Long, stop: Long): F[List[O]]
@@ -134,6 +137,9 @@ trait RedisClient[F[_], I, O] {
 
   /** Basic RPOP without the optional count — pops a single element. */
   def rPop(key: I): F[Option[O]]
+
+  /** RPOP with count — pops up to `count` elements, returns them as a list. */
+  def rPopCount(key: I, count: Long): F[List[O]]
 
   def rPush(key: I, element: I): F[Long]
   def rPushX(key: I, element: I): F[Long]
@@ -148,8 +154,14 @@ trait RedisClient[F[_], I, O] {
   /** Basic SPOP without the optional count — pops a single member. */
   def sPop(key: I): F[Option[O]]
 
+  /** SPOP with count — pops up to `count` members, returns them as a list. */
+  def sPopCount(key: I, count: Long): F[List[O]]
+
   /** Basic SRANDMEMBER without the optional count — returns a single member. */
   def sRandMember(key: I): F[Option[O]]
+
+  /** SRANDMEMBER with count — returns up to `count` random members as a list. */
+  def sRandMemberCount(key: I, count: Long): F[List[O]]
 
   def sRem(key: I, member: I): F[Long]
 
@@ -160,8 +172,14 @@ trait RedisClient[F[_], I, O] {
   /** Basic ZRANGE by rank; the BYSCORE/BYLEX/REV/LIMIT/WITHSCORES variants are not modeled. */
   def zRange(key: I, start: Long, stop: Long): F[List[O]]
 
+  /** ZRANGE with WITHSCORES — returns (member, score) pairs. */
+  def zRangeWithScores(key: I, start: Long, stop: Long): F[List[(O, Double)]]
+
   /** Basic ZRANK without WITHSCORE. None when the member is absent. */
   def zRank(key: I, member: I): F[Option[Long]]
+
+  /** ZRANK with WITHSCORE — returns (rank, score) pair. None when the member is absent. */
+  def zRankWithScore(key: I, member: I): F[Option[(Long, Double)]]
 
   def zRem(key: I, member: I): F[Long]
   def zRemRangeByRank(key: I, start: Long, stop: Long): F[Long]
@@ -169,8 +187,14 @@ trait RedisClient[F[_], I, O] {
   /** Basic ZREVRANGE by rank; the WITHSCORES variant is not modeled. */
   def zRevRange(key: I, start: Long, stop: Long): F[List[O]]
 
+  /** ZREVRANGE with WITHSCORES — returns (member, score) pairs. */
+  def zRevRangeWithScores(key: I, start: Long, stop: Long): F[List[(O, Double)]]
+
   /** Basic ZREVRANK without WITHSCORE. None when the member is absent. */
   def zRevRank(key: I, member: I): F[Option[Long]]
+
+  /** ZREVRANK with WITHSCORE — returns (rank, score) pair. None when the member is absent. */
+  def zRevRankWithScore(key: I, member: I): F[Option[(Long, Double)]]
 
   // --- Bitmap commands ---
 
@@ -315,6 +339,24 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
   private def expectDecoded(action: F[Value]): F[O] = {
     val bulkString: PartialFunction[Value, Value.RBulkString] = { case result: Value.RBulkString => result }
     Sync[F].flatMap(expect(action, bulkString))(decodeOrRaise)
+  }
+
+  /**
+   * Parses a flat array of alternating member/score bulk strings into (O, Double) pairs.
+   * Used by ZRANGE/ZREVRANGE WITHSCORES. Scores are parsed from their string representation.
+   */
+  private def decodeScorePairs(items: List[Value]): List[(O, Double)] = {
+    val bulkStrings = items.collect { case result: Value.RBulkString => result }
+    bulkStrings.grouped(2).toList.flatMap {
+      case List(member, score) =>
+        val memberOpt = decoder.decode(member).toOption
+        val scoreOpt = scala.util.Try(new String(score.value, "US-ASCII").toDouble).toOption
+        (memberOpt, scoreOpt) match {
+          case (Some(m), Some(s)) => Some((m, s))
+          case _                  => None
+        }
+      case _ => None
+    }
   }
 
   override def raw(arguments: NonEmptyList[Value.RBulkString]): F[Value] =
@@ -724,6 +766,17 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     )
   }
 
+  override def lPopCount(key: I, count: Long): F[List[O]] = {
+    val encodedKey = encode(key)
+    expect(
+      router.send(NonEmptyList.of(toBS("LPOP"), encodedKey, toBS(count.toString)), Some(encodedKey)),
+      {
+        case Value.RArray(items) => decodeList(items)
+        case Value.RNull         => List.empty
+      }
+    )
+  }
+
   override def lPush(key: I, element: I): F[Long] = {
     val encodedKey = encode(key)
     expect(
@@ -807,6 +860,17 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     )
   }
 
+  override def rPopCount(key: I, count: Long): F[List[O]] = {
+    val encodedKey = encode(key)
+    expect(
+      router.send(NonEmptyList.of(toBS("RPOP"), encodedKey, toBS(count.toString)), Some(encodedKey)),
+      {
+        case Value.RArray(items) => decodeList(items)
+        case Value.RNull         => List.empty
+      }
+    )
+  }
+
   override def rPush(key: I, element: I): F[Long] = {
     val encodedKey = encode(key)
     expect(
@@ -880,6 +944,17 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     )
   }
 
+  override def sPopCount(key: I, count: Long): F[List[O]] = {
+    val encodedKey = encode(key)
+    expect(
+      router.send(NonEmptyList.of(toBS("SPOP"), encodedKey, toBS(count.toString)), Some(encodedKey)),
+      {
+        case Value.RArray(items) => decodeList(items)
+        case Value.RNull         => List.empty
+      }
+    )
+  }
+
   override def sRandMember(key: I): F[Option[O]] = {
     val encodedKey = encode(key)
     expect(
@@ -887,6 +962,17 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
       {
         case Value.RNull               => Option.empty
         case result: Value.RBulkString => decoder.decode(result).toOption
+      }
+    )
+  }
+
+  override def sRandMemberCount(key: I, count: Long): F[List[O]] = {
+    val encodedKey = encode(key)
+    expect(
+      router.send(NonEmptyList.of(toBS("SRANDMEMBER"), encodedKey, toBS(count.toString)), Some(encodedKey)),
+      {
+        case Value.RArray(items) => decodeList(items)
+        case Value.RNull         => List.empty
       }
     )
   }
@@ -926,6 +1012,19 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     )
   }
 
+  override def zRangeWithScores(key: I, start: Long, stop: Long): F[List[(O, Double)]] = {
+    val encodedKey = encode(key)
+    expect(
+      router.send(
+        NonEmptyList.of(toBS("ZRANGE"), encodedKey, toBS(start.toString), toBS(stop.toString), toBS("WITHSCORES")),
+        Some(encodedKey)
+      ),
+      {
+        case Value.RArray(items) => decodeScorePairs(items)
+      }
+    )
+  }
+
   override def zRank(key: I, member: I): F[Option[Long]] = {
     val encodedKey = encode(key)
     expect(
@@ -933,6 +1032,18 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
       {
         case Value.RNull         => Option.empty
         case number: Value.RLong => Some(number.value)
+      }
+    )
+  }
+
+  override def zRankWithScore(key: I, member: I): F[Option[(Long, Double)]] = {
+    val encodedKey = encode(key)
+    expect(
+      router.send(NonEmptyList.of(toBS("ZRANK"), encodedKey, encode(member), toBS("WITHSCORE")), Some(encodedKey)),
+      {
+        case Value.RNull => Option.empty
+        case Value.RArray(List(Value.RLong(rank), score: Value.RBulkString)) =>
+          scala.util.Try(new String(score.value, "US-ASCII").toDouble).toOption.map(s => (rank, s))
       }
     )
   }
@@ -973,6 +1084,19 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     )
   }
 
+  override def zRevRangeWithScores(key: I, start: Long, stop: Long): F[List[(O, Double)]] = {
+    val encodedKey = encode(key)
+    expect(
+      router.send(
+        NonEmptyList.of(toBS("ZREVRANGE"), encodedKey, toBS(start.toString), toBS(stop.toString), toBS("WITHSCORES")),
+        Some(encodedKey)
+      ),
+      {
+        case Value.RArray(items) => decodeScorePairs(items)
+      }
+    )
+  }
+
   override def zRevRank(key: I, member: I): F[Option[Long]] = {
     val encodedKey = encode(key)
     expect(
@@ -980,6 +1104,18 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
       {
         case Value.RNull         => Option.empty
         case number: Value.RLong => Some(number.value)
+      }
+    )
+  }
+
+  override def zRevRankWithScore(key: I, member: I): F[Option[(Long, Double)]] = {
+    val encodedKey = encode(key)
+    expect(
+      router.send(NonEmptyList.of(toBS("ZREVRANK"), encodedKey, encode(member), toBS("WITHSCORE")), Some(encodedKey)),
+      {
+        case Value.RNull => Option.empty
+        case Value.RArray(List(Value.RLong(rank), score: Value.RBulkString)) =>
+          scala.util.Try(new String(score.value, "US-ASCII").toDouble).toOption.map(s => (rank, s))
       }
     )
   }

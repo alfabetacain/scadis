@@ -360,4 +360,84 @@ class ClientSuite extends CatsEffectSuite {
       }
     }
   }
+
+  // --- Category 2: Response-shape variants ---
+
+  test("LPOP with count — returns list of popped elements") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("lpop-count")
+      for {
+        _     <- client.lPush(key, "a")
+        _     <- client.lPush(key, "b")
+        _     <- client.lPush(key, "c")
+        popped <- client.lPopCount(key, 2)
+        remaining <- client.lLen(key)
+      } yield {
+        assertEquals(popped.size, 2)
+        assertEquals(remaining, 1L)
+      }
+    }
+  }
+
+  test("LPOP with count on empty list — returns empty list") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("lpop-empty")
+      for {
+        popped <- client.lPopCount(key, 5)
+      } yield assertEquals(popped, List.empty)
+    }
+  }
+
+  test("RPOP with count — returns list of popped elements") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("rpop-count")
+      for {
+        _     <- client.rPush(key, "a")
+        _     <- client.rPush(key, "b")
+        _     <- client.rPush(key, "c")
+        popped <- client.rPopCount(key, 2)
+        remaining <- client.lLen(key)
+      } yield {
+        assertEquals(popped.size, 2)
+        assertEquals(remaining, 1L)
+      }
+    }
+  }
+
+  test("SPOP with count — returns list of popped members") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("spop-count")
+      for {
+        _     <- client.sAdd(key, "a")
+        _     <- client.sAdd(key, "b")
+        _     <- client.sAdd(key, "c")
+        popped <- client.sPopCount(key, 2)
+        remaining <- client.sCard(key)
+      } yield {
+        assertEquals(popped.size, 2)
+        assertEquals(remaining, 1L)
+      }
+    }
+  }
+
+  test("SRANDMEMBER with count — returns list of random members") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("srand-count")
+      for {
+        _     <- client.sAdd(key, "a")
+        _     <- client.sAdd(key, "b")
+        _     <- client.sAdd(key, "c")
+        members <- client.sRandMemberCount(key, 2)
+        card <- client.sCard(key)
+      } yield {
+        assertEquals(members.size, 2)
+        assertEquals(card, 3L, "SRANDMEMBER should not remove elements")
+      }
+    }
+  }
 }
