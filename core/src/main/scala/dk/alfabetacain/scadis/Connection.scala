@@ -72,18 +72,9 @@ object Connection {
       // a new one. get returns a Resource that holds a semaphore read-lock,
       // preventing swap from releasing the socket while it is in use.
       hotswap <- NonEmptyHotswap[F, Socket[F]](connect)
-      // Spawn the runStreams fiber with a finalizer that cancels AND joins it.
-      // .background only calls cancel without waiting — the HotSwap finalizer
-      // could then run while the fiber is still inside swap's uncancelable
-      // region, causing "NonEmptyHotswap already finalized". join waits for
-      // the fiber to actually reach its final state before the HotSwap is
-      // finalized (this Resource is acquired after hotswap, so it is
-      // finalized before it).
-      _ <- Resource.make(
-        runStreams(state, signal, hotswap, connect, autoReconnect)
-          .guarantee(shutdown(state))
-          .start
-      )(fiber => fiber.cancel *> fiber.join.void)
+      _ <- runStreams(state, signal, hotswap, connect, autoReconnect)
+        .guarantee(shutdown(state))
+        .background
       conn = new Connection[F] {
         override def send(input: NonEmptyList[Value.RBulkString]): F[Value] = {
           for {
