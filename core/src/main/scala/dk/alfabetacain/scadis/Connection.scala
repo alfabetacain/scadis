@@ -7,6 +7,7 @@ import cats.effect.kernel.Async
 import cats.effect.kernel.Deferred
 import cats.effect.kernel.Ref
 import cats.effect.kernel.Resource
+import cats.effect.std.NonEmptyHotswap
 import cats.effect.std.Semaphore
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -62,9 +63,27 @@ object Connection {
         Deferred[F, Unit].flatMap(d => Ref.of[F, Deferred[F, Unit]](d))
       )
       backpressure <- Resource.eval(Semaphore[F](maxPending.toLong))
-      _ <- runStreams(state, signal, connect, autoReconnect)
-        .guarantee(shutdown(state))
-        .background
+      // NonEmptyHotswap acquires the initial socket during Resource acquisition.
+      // If the TCP connect fails (refused, unreachable, etc.), acquisition
+      // fails and the error propagates to the caller. This fixes the dead
+      // error handler in Cluster.getConnectionFromAddress: previously the
+      // connect ran inside a .background fiber and failures were invisible.
+      // On reconnect, swap atomically releases the old socket and acquires
+      // a new one. get returns a Resource that holds a semaphore read-lock,
+      // preventing swap from releasing the socket while it is in use.
+      hotswap <- NonEmptyHotswap[F, Socket[F]](connect)
+      // Spawn the runStreams fiber with a finalizer that cancels AND joins it.
+      // .background only calls cancel without waiting — the HotSwap finalizer
+      // could then run while the fiber is still inside swap's uncancelable
+      // region, causing "NonEmptyHotswap already finalized". join waits for
+      // the fiber to actually reach its final state before the HotSwap is
+      // finalized (this Resource is acquired after hotswap, so it is
+      // finalized before it).
+      _ <- Resource.make(
+        runStreams(state, signal, hotswap, connect, autoReconnect)
+          .guarantee(shutdown(state))
+          .start
+      )(fiber => fiber.cancel *> fiber.join.void)
       conn = new Connection[F] {
         override def send(input: NonEmptyList[Value.RBulkString]): F[Value] = {
           for {
@@ -199,25 +218,37 @@ object Connection {
       .drain
   }
 
+  /** Run writer+reader on a single socket until the connection drops. */
+  private def runOnSocket[F[_]: Async](
+      state: Ref[F, State[F]],
+      signal: Ref[F, Deferred[F, Unit]],
+      socket: Socket[F]
+  ): F[Unit] = {
+    val fibers = for {
+      writerFiber <- writer(state, signal, socket).background
+      readerFiber <- reader(state, socket).background
+    } yield (readerFiber, writerFiber)
+    fibers.use { case (readerFiber, writerFiber) =>
+      // Note: .background returns a join effect F[Outcome[...]], not a Fiber.
+      // The join returns Outcome.Errored as a value, never raises, so race
+      // completes on any outcome — reconnect works for both errors and EOF.
+      Async[F].race(writerFiber, readerFiber).void
+    }
+  }
+
   private def runStreams[F[_]: Async: Logger](
       state: Ref[F, State[F]],
       signal: Ref[F, Deferred[F, Unit]],
+      hotswap: NonEmptyHotswap[F, Socket[F]],
       connect: Resource[F, Socket[F]],
       autoReconnect: Boolean
   ): F[Unit] = {
     val log = Logger[F]
     for {
-      _ <- connect.use { socket =>
-        val fibers = for {
-          writerFiber <- writer(state, signal, socket).background
-          readerFiber <- reader(state, socket).background
-        } yield (readerFiber, writerFiber)
-        fibers.use { case (readerFiber, writerFiber) =>
-          // Note: .background returns a join effect F[Outcome[...]], not a Fiber.
-          // The join returns Outcome.Errored as a value, never raises, so race
-          // completes on any outcome — reconnect works for both errors and EOF.
-          Async[F].race(writerFiber, readerFiber)
-        }
+      // get returns a Resource that holds a semaphore read-lock for the
+      // duration of use, so swap cannot release the socket mid-use.
+      _ <- hotswap.get.use { socket =>
+        runOnSocket(state, signal, socket)
       }
       _ <- if (autoReconnect) {
         for {
@@ -229,7 +260,11 @@ object Connection {
           }
           _ <- log.info(s"Reclaimed $reclaimed in-flight items for re-send")
           _ <- signalChange(signal)
-          _ <- runStreams(state, signal, connect, autoReconnect)
+          // Swap atomically releases the old (broken) socket and acquires
+          // a new one. If the new connect fails, the error propagates up and
+          // terminates this fiber — pending sends are failed by shutdown.
+          _ <- hotswap.swap(connect)
+          _ <- runStreams(state, signal, hotswap, connect, autoReconnect)
         } yield ()
       } else {
         Async[F].unit

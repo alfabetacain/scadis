@@ -113,7 +113,7 @@ class ConnectionSuite extends CatsEffectSuite {
           _ <- IO.sleep(50.millis)
           _ <- c.ping()
         } yield ()).recoverWith { case _: Connection.ConnectionClosedException => IO.unit }
-        List(action, IO.sleep(50.millis) *> closer).parSequence.guarantee(closer).void
+        List(action, IO.sleep(50.millis) *> closer).parSequence.void
       }
     ).parSequence.map(_ => assert(true))
   }

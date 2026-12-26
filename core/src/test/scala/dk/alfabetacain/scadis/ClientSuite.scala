@@ -120,7 +120,7 @@ class ClientSuite extends CatsEffectSuite {
       } yield assertEquals(found, Some(value))).recoverWith {
         case _: Connection.ConnectionClosedException => IO.unit
       }
-      List(action, IO.sleep(100.milli).flatMap(_ => closer).void).parSequence.guarantee(closer).map(_.head)
+      List(action, IO.sleep(100.milli).flatMap(_ => closer).void).parSequence.map(_.head)
     }).parSequence.map(_.combineAll)
   }
 

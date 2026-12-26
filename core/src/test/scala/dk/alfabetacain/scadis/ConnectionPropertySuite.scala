@@ -541,7 +541,7 @@ class ConnectionPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite
   }
 
   Impl.values.foreach { impl =>
-    test(s"error: connecting to a dead port fails sends, never hangs [$impl]") {
+    test(s"error: connecting to a dead port fails, never hangs [$impl]") {
       // A port that was just closed: nothing listens on it, so connects are refused.
       val port = {
         val ss = new java.net.ServerSocket(0)
@@ -550,27 +550,29 @@ class ConnectionPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite
         p
       }
       val address = SocketAddress(host"localhost", Port.fromInt(port).get)
-      makeConnection(Network[IO].connect(address), impl).use { conn =>
-        for {
-          result <- conn.send(pingCmd).attempt.timeoutTo(
+      // Default impl: NonEmptyHotswap acquires the initial socket eagerly during
+      // Resource acquisition, so the ConnectException surfaces here (this is
+      // the fix for the dead error handler bug). Simple impl: lazy connect,
+      // acquisition succeeds and the failure surfaces on send.
+      makeConnection(Network[IO].connect(address), impl).allocated.attempt.timeoutTo(
+        15.seconds,
+        IO.raiseError(new AssertionError(s"[$impl] connect to dead port hung"))
+      ).flatMap {
+        case Left(e: java.net.ConnectException) =>
+          // Expected for Default: eager connect fails during acquisition.
+          IO(assert(true, s"[$impl] connect failed eagerly as expected"))
+        case Left(e) =>
+          IO(fail(s"[$impl] expected ConnectException during acquisition, got: $e"))
+        case Right((conn, release)) =>
+          // Simple impl: acquisition succeeded (lazy), send should fail.
+          conn.send(pingCmd).attempt.timeoutTo(
             15.seconds,
             IO.raiseError(new AssertionError(s"[$impl] send on a dead connection hung"))
-          )
-          _ <- IO(impl match {
-            case Impl.Simple =>
-              assert(result.isLeft, s"[$impl] expected connect failure, got: $result")
-            case _ =>
-              result match {
-                case Left(e) =>
-                  assert(
-                    e.isInstanceOf[Connection.ConnectionClosedException],
-                    s"[$impl] expected ConnectionClosedException, got: $e"
-                  )
-                case Right(v) =>
-                  fail(s"[$impl] expected failure, got success: $v")
-              }
-          })
-        } yield ()
+          ).guarantee(release).flatMap { result =>
+            IO {
+              assert(result.isLeft, s"[$impl] expected send failure, got: $result")
+            }
+          }
       }
     }
   }

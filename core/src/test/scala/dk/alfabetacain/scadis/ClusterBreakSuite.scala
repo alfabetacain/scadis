@@ -652,7 +652,7 @@ class ClusterBreakSuite extends CatsEffectSuite {
   //      ConnectionClosedException, even after the node recovers.
   // ===========================================================================
 
-  test("BUG: connection creation failure is not propagated to getConnectionFromAddress callers".ignore) {
+  test("FIXED: connection creation failure is propagated to getConnectionFromAddress callers") {
     val main = addr(7000)
     val x = addr(7001)
     makeHarness(main).use { h =>
@@ -661,37 +661,47 @@ class ClusterBreakSuite extends CatsEffectSuite {
         result <- h.cluster.getConnectionFromAddress(x).attempt.timeoutTo(5.seconds, deadlock("getConnectionFromAddress hung on a down node"))
         _ <- IO(assert(
           result.isLeft,
-          s"BUG: connect failure was not propagated — getConnectionFromAddress returned $result. " +
-            "The TCP connect happens in Connection.make's background fiber (runStreams), after the " +
-            "Deferred was already completed with Right(connection), so the error handler that should " +
-            "complete it with Left(error) never runs."
+          s"expected connect failure to propagate, got $result"
         ))
       } yield ()
     }
   }
 
-  test("BUG: a failed connection is cached forever — no retry after the node recovers".ignore) {
+  test("FIXED: a failed connection is not cached — retry succeeds after the node recovers") {
     val main = addr(7000)
     val x = addr(7001)
     makeHarness(main).use { h =>
       for {
         sockX2 <- FakeSocket.make()
+        // Node is down: connect fails. With the NonEmptyHotswap fix, the
+        // ConnectException propagates from Connection.make during Resource
+        // acquisition, the error handler in getConnectionFromAddress completes
+        // the Deferred with Left(error) and removes the map entry.
         _ <- h.network.script(x, Left(new ConnectException("Connection refused")))
-        conn1 <- h.cluster.getConnectionFromAddress(x)
-        send1 <- conn1.send(pingCmd).attempt.timeoutTo(5.seconds, deadlock("send on dead connection hung"))
-        _ <- IO(assert(send1.isLeft, s"expected the send on the dead connection to fail, got $send1"))
-        // the node recovers: the next connect would succeed
+        result1 <- h.cluster.getConnectionFromAddress(x).attempt
+          .timeoutTo(5.seconds, deadlock("getConnectionFromAddress hung on a down node"))
+        _ <- IO(assert(
+          result1.isLeft,
+          s"expected connect failure to propagate, got $result1"
+        ))
+        // The node recovers: the next connect succeeds. Since the failed entry
+        // was removed from the cache, a fresh connection is created.
         _ <- h.network.script(x, Right(sockX2))
-        _ <- h.cluster.getConnectionFromAddress(x).timeoutTo(5.seconds, deadlock("re-connect hung"))
+        conn2 <- h.cluster.getConnectionFromAddress(x)
+          .timeoutTo(5.seconds, deadlock("re-connect hung"))
         count <- h.network.connectCount(x)
         _ <- IO(assertEquals(
           count,
           2,
-          s"BUG: no retry — the dead connection is still cached (connect count = $count, expected 2). " +
-            "The map entry is only removed by the error handler in getConnectionFromAddress, which never " +
-            "runs (see the other BUG test), so a recovered master is never re-connected and all operations " +
-            "on its slots keep failing with ConnectionClosedException forever."
+          s"expected 2 connects (failed + retry after recovery), got $count"
         ))
+        // The new connection works.
+        sendFiber <- conn2.send(pingCmd).start
+        _ <- FakeSocket.readWritten(sockX2, "recovered connection never wrote PING")
+        _ <- FakeSocket.pushResponse(sockX2, Value.RString("PONG"))
+        sendResult <- sendFiber.joinWithNever
+          .timeoutTo(5.seconds, deadlock("send on recovered connection hung"))
+        _ <- IO(assertEquals(sendResult, Value.RString("PONG")))
       } yield ()
     }
   }
