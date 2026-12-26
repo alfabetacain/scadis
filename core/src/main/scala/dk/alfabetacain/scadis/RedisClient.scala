@@ -119,8 +119,14 @@ trait RedisClient[F[_], I, O] {
   // --- Hash commands ---
 
   def hDel(key: I, field: I): F[Long]
+
+  /** HDEL with multiple fields. Returns the number of fields removed. */
+  def hDelMany(key: I, fields: NonEmptyList[I]): F[Long]
   def hExists(key: I, field: I): F[Boolean]
   def hGet(key: I, field: I): F[Option[O]]
+
+  /** HMGET — returns values for multiple fields. None for missing fields. */
+  def hMget(key: I, fields: NonEmptyList[I]): F[List[Option[O]]]
 
   /** All fields and values as one flat, alternating list: field, value, field, value, ... */
   def hGetAll(key: I): F[List[O]]
@@ -132,6 +138,9 @@ trait RedisClient[F[_], I, O] {
   def hKeys(key: I): F[List[O]]
   def hLen(key: I): F[Long]
   def hSet(key: I, field: I, value: I): F[Long]
+
+  /** HSET with multiple field-value pairs. Returns the number of new fields added. */
+  def hSetMany(key: I, pairs: NonEmptyList[(I, I)]): F[Long]
   def hSetNx(key: I, field: I, value: I): F[Boolean]
   def hStrLen(key: I, field: I): F[Long]
   def hVals(key: I): F[List[O]]
@@ -148,6 +157,10 @@ trait RedisClient[F[_], I, O] {
   def lPopCount(key: I, count: Long): F[List[O]]
 
   def lPush(key: I, element: I): F[Long]
+
+  /** LPUSH with multiple elements. Returns the list length after the push. */
+  def lPushMany(key: I, elements: NonEmptyList[I]): F[Long]
+
   def lPushX(key: I, element: I): F[Long]
   def lRange(key: I, start: Long, stop: Long): F[List[O]]
   def lRem(key: I, count: Long, element: I): F[Long]
@@ -161,11 +174,18 @@ trait RedisClient[F[_], I, O] {
   def rPopCount(key: I, count: Long): F[List[O]]
 
   def rPush(key: I, element: I): F[Long]
+
+  /** RPUSH with multiple elements. Returns the list length after the push. */
+  def rPushMany(key: I, elements: NonEmptyList[I]): F[Long]
+
   def rPushX(key: I, element: I): F[Long]
 
   // --- Set commands ---
 
   def sAdd(key: I, member: I): F[Long]
+
+  /** SADD with multiple members. Returns the number of new members added. */
+  def sAddMany(key: I, members: NonEmptyList[I]): F[Long]
   def sCard(key: I): F[Long]
   def sIsMember(key: I, member: I): F[Boolean]
   def sMembers(key: I): F[List[O]]
@@ -183,6 +203,9 @@ trait RedisClient[F[_], I, O] {
   def sRandMemberCount(key: I, count: Long): F[List[O]]
 
   def sRem(key: I, member: I): F[Long]
+
+  /** SREM with multiple members. Returns the number of members removed. */
+  def sRemMany(key: I, members: NonEmptyList[I]): F[Long]
 
   /**
    * SDIFF — members in the first set but not in the others.
@@ -222,6 +245,9 @@ trait RedisClient[F[_], I, O] {
   def zRankWithScore(key: I, member: I): F[Option[(Long, Double)]]
 
   def zRem(key: I, member: I): F[Long]
+
+  /** ZREM with multiple members. Returns the number of members removed. */
+  def zRemMany(key: I, members: NonEmptyList[I]): F[Long]
   def zRemRangeByRank(key: I, start: Long, stop: Long): F[Long]
 
   /** Basic ZREVRANGE by rank; the WITHSCORES variant is not modeled. */
@@ -259,6 +285,9 @@ trait RedisClient[F[_], I, O] {
 
   /** Adds `element`. Returns true when the HyperLogLog representation was altered. */
   def pfAdd(key: I, element: I): F[Boolean]
+
+  /** PFADD with multiple elements. Returns true when the representation was altered. */
+  def pfAddMany(key: I, elements: NonEmptyList[I]): F[Boolean]
 
   def pfCount(key: I): F[Long]
 
@@ -755,6 +784,17 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     )
   }
 
+  override def hDelMany(key: I, fields: NonEmptyList[I]): F[Long] = {
+    val encodedKey = encode(key)
+    val args = NonEmptyList(toBS("HDEL"), encodedKey :: fields.map(encode).toList)
+    expect(
+      router.send(args, Some(encodedKey)),
+      {
+        case number: Value.RLong => number.value
+      }
+    )
+  }
+
   override def hExists(key: I, field: I): F[Boolean] = {
     val encodedKey = encode(key)
     expect(
@@ -772,6 +812,22 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
       {
         case Value.RNull               => Option.empty
         case result: Value.RBulkString => decoder.decode(result).toOption
+      }
+    )
+  }
+
+  override def hMget(key: I, fields: NonEmptyList[I]): F[List[Option[O]]] = {
+    val encodedKey = encode(key)
+    val args = NonEmptyList(toBS("HMGET"), encodedKey :: fields.map(encode).toList)
+    expect(
+      router.send(args, Some(encodedKey)),
+      {
+        case Value.RArray(items) =>
+          items.map {
+            case Value.RNull               => Option.empty
+            case result: Value.RBulkString => decoder.decode(result).toOption
+            case _                         => Option.empty
+          }
       }
     )
   }
@@ -833,6 +889,18 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     val encodedKey = encode(key)
     expect(
       router.send(NonEmptyList.of(toBS("HSET"), encodedKey, encode(field), encode(value)), Some(encodedKey)),
+      {
+        case number: Value.RLong => number.value
+      }
+    )
+  }
+
+  override def hSetMany(key: I, pairs: NonEmptyList[(I, I)]): F[Long] = {
+    val encodedKey = encode(key)
+    val encodedPairs = pairs.toList.flatMap { case (f, v) => List(encode(f), encode(v)) }
+    val args = NonEmptyList(toBS("HSET"), encodedKey :: encodedPairs)
+    expect(
+      router.send(args, Some(encodedKey)),
       {
         case number: Value.RLong => number.value
       }
@@ -918,6 +986,17 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     val encodedKey = encode(key)
     expect(
       router.send(NonEmptyList.of(toBS("LPUSH"), encodedKey, encode(element)), Some(encodedKey)),
+      {
+        case number: Value.RLong => number.value
+      }
+    )
+  }
+
+  override def lPushMany(key: I, elements: NonEmptyList[I]): F[Long] = {
+    val encodedKey = encode(key)
+    val args = NonEmptyList(toBS("LPUSH"), encodedKey :: elements.map(encode).toList)
+    expect(
+      router.send(args, Some(encodedKey)),
       {
         case number: Value.RLong => number.value
       }
@@ -1018,6 +1097,17 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     )
   }
 
+  override def rPushMany(key: I, elements: NonEmptyList[I]): F[Long] = {
+    val encodedKey = encode(key)
+    val args = NonEmptyList(toBS("RPUSH"), encodedKey :: elements.map(encode).toList)
+    expect(
+      router.send(args, Some(encodedKey)),
+      {
+        case number: Value.RLong => number.value
+      }
+    )
+  }
+
   override def rPushX(key: I, element: I): F[Long] = {
     val encodedKey = encode(key)
     expect(
@@ -1034,6 +1124,17 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     val encodedKey = encode(key)
     expect(
       router.send(NonEmptyList.of(toBS("SADD"), encodedKey, encode(member)), Some(encodedKey)),
+      {
+        case number: Value.RLong => number.value
+      }
+    )
+  }
+
+  override def sAddMany(key: I, members: NonEmptyList[I]): F[Long] = {
+    val encodedKey = encode(key)
+    val args = NonEmptyList(toBS("SADD"), encodedKey :: members.map(encode).toList)
+    expect(
+      router.send(args, Some(encodedKey)),
       {
         case number: Value.RLong => number.value
       }
@@ -1118,6 +1219,17 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     val encodedKey = encode(key)
     expect(
       router.send(NonEmptyList.of(toBS("SREM"), encodedKey, encode(member)), Some(encodedKey)),
+      {
+        case number: Value.RLong => number.value
+      }
+    )
+  }
+
+  override def sRemMany(key: I, members: NonEmptyList[I]): F[Long] = {
+    val encodedKey = encode(key)
+    val args = NonEmptyList(toBS("SREM"), encodedKey :: members.map(encode).toList)
+    expect(
+      router.send(args, Some(encodedKey)),
       {
         case number: Value.RLong => number.value
       }
@@ -1235,6 +1347,17 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     val encodedKey = encode(key)
     expect(
       router.send(NonEmptyList.of(toBS("ZREM"), encodedKey, encode(member)), Some(encodedKey)),
+      {
+        case number: Value.RLong => number.value
+      }
+    )
+  }
+
+  override def zRemMany(key: I, members: NonEmptyList[I]): F[Long] = {
+    val encodedKey = encode(key)
+    val args = NonEmptyList(toBS("ZREM"), encodedKey :: members.map(encode).toList)
+    expect(
+      router.send(args, Some(encodedKey)),
       {
         case number: Value.RLong => number.value
       }
@@ -1375,6 +1498,17 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     val encodedKey = encode(key)
     expect(
       router.send(NonEmptyList.of(toBS("PFADD"), encodedKey, encode(element)), Some(encodedKey)),
+      {
+        case number: Value.RLong => number.value != 0
+      }
+    )
+  }
+
+  override def pfAddMany(key: I, elements: NonEmptyList[I]): F[Boolean] = {
+    val encodedKey = encode(key)
+    val args = NonEmptyList(toBS("PFADD"), encodedKey :: elements.map(encode).toList)
+    expect(
+      router.send(args, Some(encodedKey)),
       {
         case number: Value.RLong => number.value != 0
       }

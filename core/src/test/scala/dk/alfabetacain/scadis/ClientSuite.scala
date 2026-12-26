@@ -695,4 +695,138 @@ class ClientSuite extends CatsEffectSuite {
       }
     }
   }
+
+  // --- Category 5: Variadic same-key commands ---
+
+  test("HDEL with multiple fields") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("hdel-many")
+      for {
+        _       <- client.hSetMany(key, NonEmptyList.of(("f1", "v1"), ("f2", "v2"), ("f3", "v3")))
+        deleted <- client.hDelMany(key, NonEmptyList.of("f1", "f2"))
+        remaining <- client.hLen(key)
+      } yield {
+        assertEquals(deleted, 2L)
+        assertEquals(remaining, 1L)
+      }
+    }
+  }
+
+  test("HSET with multiple field-value pairs") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("hset-many")
+      for {
+        added <- client.hSetMany(key, NonEmptyList.of(("f1", "v1"), ("f2", "v2"), ("f3", "v3")))
+        len   <- client.hLen(key)
+        v1    <- client.hGet(key, "f1")
+        v2    <- client.hGet(key, "f2")
+      } yield {
+        assertEquals(added, 3L)
+        assertEquals(len, 3L)
+        assertEquals(v1, Some("v1"))
+        assertEquals(v2, Some("v2"))
+      }
+    }
+  }
+
+  test("HMGET — returns values for multiple fields") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("hmget")
+      for {
+        _       <- client.hSetMany(key, NonEmptyList.of(("f1", "v1"), ("f2", "v2")))
+        values  <- client.hMget(key, NonEmptyList.of("f1", "f2", "f3"))
+      } yield {
+        assertEquals(values, List(Some("v1"), Some("v2"), None))
+      }
+    }
+  }
+
+  test("LPUSH with multiple elements") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("lpush-many")
+      for {
+        len <- client.lPushMany(key, NonEmptyList.of("a", "b", "c"))
+      } yield assertEquals(len, 3L)
+    }
+  }
+
+  test("RPUSH with multiple elements") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("rpush-many")
+      for {
+        len <- client.rPushMany(key, NonEmptyList.of("a", "b", "c"))
+        items <- client.lRange(key, 0, -1)
+      } yield {
+        assertEquals(len, 3L)
+        assertEquals(items, List("a", "b", "c"))
+      }
+    }
+  }
+
+  test("SADD with multiple members") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("sadd-many")
+      for {
+        added <- client.sAddMany(key, NonEmptyList.of("a", "b", "c"))
+        card  <- client.sCard(key)
+      } yield {
+        assertEquals(added, 3L)
+        assertEquals(card, 3L)
+      }
+    }
+  }
+
+  test("SREM with multiple members") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("srem-many")
+      for {
+        _       <- client.sAddMany(key, NonEmptyList.of("a", "b", "c", "d"))
+        removed <- client.sRemMany(key, NonEmptyList.of("a", "b"))
+        card    <- client.sCard(key)
+      } yield {
+        assertEquals(removed, 2L)
+        assertEquals(card, 2L)
+      }
+    }
+  }
+
+  test("ZREM with multiple members") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("zrem-many")
+      for {
+        _       <- client.zAdd(key, 1.0, "a")
+        _       <- client.zAdd(key, 2.0, "b")
+        _       <- client.zAdd(key, 3.0, "c")
+        removed <- client.zRemMany(key, NonEmptyList.of("a", "b"))
+        card    <- client.zCard(key)
+      } yield {
+        assertEquals(removed, 2L)
+        assertEquals(card, 1L)
+      }
+    }
+  }
+
+  test("PFADD with multiple elements") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("pfadd-many")
+      for {
+        first  <- client.pfAddMany(key, NonEmptyList.of("a", "b", "c"))
+        second <- client.pfAddMany(key, NonEmptyList.of("a", "b", "c"))
+        count  <- client.pfCount(key)
+      } yield {
+        assert(first, "First PFADD should alter the HLL")
+        assert(!second, "Second PFADD with same elements should not alter")
+        assert(count > 0, s"PFCOUNT should be positive, got $count")
+      }
+    }
+  }
 }
