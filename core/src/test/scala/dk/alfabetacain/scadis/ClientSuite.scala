@@ -440,4 +440,128 @@ class ClientSuite extends CatsEffectSuite {
       }
     }
   }
+
+  // --- Category 3: Multi-key commands ---
+
+  test("MGET — returns values for multiple keys") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val k1 = randomStr("mget-1")
+      val k2 = randomStr("mget-2")
+      val k3 = randomStr("mget-3")
+      for {
+        _       <- client.set(k1, "v1")
+        _       <- client.set(k2, "v2")
+        values  <- client.mget(NonEmptyList.of(k1, k2, k3))
+      } yield {
+        assertEquals(values, List(Some("v1"), Some("v2"), None))
+      }
+    }
+  }
+
+  test("MSET — sets multiple key-value pairs") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val k1 = randomStr("mset-1")
+      val k2 = randomStr("mset-2")
+      for {
+        result <- client.mset(NonEmptyList.of((k1, "v1"), (k2, "v2")))
+        v1     <- client.get(k1)
+        v2     <- client.get(k2)
+      } yield {
+        assert(result, "MSET should return true")
+        assertEquals(v1, Some("v1"))
+        assertEquals(v2, Some("v2"))
+      }
+    }
+  }
+
+  test("DEL with multiple keys") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val k1 = randomStr("del-1")
+      val k2 = randomStr("del-2")
+      val k3 = randomStr("del-3")
+      for {
+        _       <- client.set(k1, "v1")
+        _       <- client.set(k2, "v2")
+        _       <- client.set(k3, "v3")
+        deleted <- client.delMany(NonEmptyList.of(k1, k2, k3))
+        e1      <- client.exists(k1)
+        e2      <- client.exists(k2)
+        e3      <- client.exists(k3)
+      } yield {
+        assertEquals(deleted, 3L)
+        assert(!e1 && !e2 && !e3, "All keys should be deleted")
+      }
+    }
+  }
+
+  test("EXISTS with multiple keys — returns count") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val k1 = randomStr("exists-1")
+      val k2 = randomStr("exists-2")
+      val k3 = randomStr("exists-3")
+      for {
+        _     <- client.set(k1, "v1")
+        _     <- client.set(k2, "v2")
+        count <- client.existsMany(NonEmptyList.of(k1, k2, k3))
+      } yield assertEquals(count, 2L)
+    }
+  }
+
+  test("SDIFF — members in first set but not others") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val k1 = randomStr("sdiff-1")
+      val k2 = randomStr("sdiff-2")
+      for {
+        _      <- client.sAdd(k1, "a")
+        _      <- client.sAdd(k1, "b")
+        _      <- client.sAdd(k1, "c")
+        _      <- client.sAdd(k2, "b")
+        _      <- client.sAdd(k2, "d")
+        result <- client.sDiff(NonEmptyList.of(k1, k2))
+      } yield {
+        assertEquals(result.toSet, Set("a", "c"))
+      }
+    }
+  }
+
+  test("SINTER — members present in all sets") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val k1 = randomStr("sinter-1")
+      val k2 = randomStr("sinter-2")
+      for {
+        _      <- client.sAdd(k1, "a")
+        _      <- client.sAdd(k1, "b")
+        _      <- client.sAdd(k1, "c")
+        _      <- client.sAdd(k2, "b")
+        _      <- client.sAdd(k2, "c")
+        _      <- client.sAdd(k2, "d")
+        result <- client.sInter(NonEmptyList.of(k1, k2))
+      } yield {
+        assertEquals(result.toSet, Set("b", "c"))
+      }
+    }
+  }
+
+  test("SUNION — members present in any set") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val k1 = randomStr("sunion-1")
+      val k2 = randomStr("sunion-2")
+      for {
+        _      <- client.sAdd(k1, "a")
+        _      <- client.sAdd(k1, "b")
+        _      <- client.sAdd(k2, "c")
+        _      <- client.sAdd(k2, "d")
+        result <- client.sUnion(NonEmptyList.of(k1, k2))
+      } yield {
+        assertEquals(result.toSet, Set("a", "b", "c", "d"))
+      }
+    }
+  }
 }

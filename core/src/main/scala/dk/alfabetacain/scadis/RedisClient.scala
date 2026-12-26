@@ -100,6 +100,19 @@ trait RedisClient[F[_], I, O] {
   def setRange(key: I, offset: Long, value: I): F[Long]
   def strLen(key: I): F[Long]
 
+  /**
+   * MGET — returns values for multiple keys. In cluster mode, all keys must
+   * hash to the same slot (Redis returns CROSSSLOT otherwise).
+   * Routes by the first key.
+   */
+  def mget(keys: NonEmptyList[I]): F[List[Option[O]]]
+
+  /**
+   * MSET — sets multiple key-value pairs. In cluster mode, all keys must
+   * hash to the same slot. Routes by the first key.
+   */
+  def mset(pairs: NonEmptyList[(I, I)]): F[Boolean]
+
   // --- Hash commands ---
 
   def hDel(key: I, field: I): F[Long]
@@ -164,6 +177,24 @@ trait RedisClient[F[_], I, O] {
   def sRandMemberCount(key: I, count: Long): F[List[O]]
 
   def sRem(key: I, member: I): F[Long]
+
+  /**
+   * SDIFF — members in the first set but not in the others.
+   * In cluster mode, all keys must hash to the same slot. Routes by the first key.
+   */
+  def sDiff(keys: NonEmptyList[I]): F[List[O]]
+
+  /**
+   * SINTER — members present in all sets.
+   * In cluster mode, all keys must hash to the same slot. Routes by the first key.
+   */
+  def sInter(keys: NonEmptyList[I]): F[List[O]]
+
+  /**
+   * SUNION — members present in any set.
+   * In cluster mode, all keys must hash to the same slot. Routes by the first key.
+   */
+  def sUnion(keys: NonEmptyList[I]): F[List[O]]
 
   // --- Sorted set commands ---
 
@@ -236,7 +267,20 @@ trait RedisClient[F[_], I, O] {
   // --- Generic (key) commands ---
 
   def del(key: I): F[Long]
+
+  /**
+   * DEL with multiple keys. In cluster mode, all keys must hash to the same slot.
+   * Routes by the first key.
+   */
+  def delMany(keys: NonEmptyList[I]): F[Long]
+
   def exists(key: I): F[Boolean]
+
+  /**
+   * EXISTS with multiple keys — returns the count of existing keys.
+   * In cluster mode, all keys must hash to the same slot. Routes by the first key.
+   */
+  def existsMany(keys: NonEmptyList[I]): F[Long]
 
   /** EXPIRE with optional condition (NX/XX/GT/LT). False when the key is missing. */
   def expire(key: I, seconds: Long, opts: ExpireOptions = ExpireOptions()): F[Boolean]
@@ -275,10 +319,22 @@ trait RedisClient[F[_], I, O] {
 
   def touch(key: I): F[Long]
 
+  /**
+   * TOUCH with multiple keys. In cluster mode, all keys must hash to the same slot.
+   * Routes by the first key.
+   */
+  def touchMany(keys: NonEmptyList[I]): F[Long]
+
   /** Time to live in seconds; -1 when the key has no expiry, -2 when it is missing. */
   def ttl(key: I): F[Long]
 
   def unlink(key: I): F[Long]
+
+  /**
+   * UNLINK with multiple keys. In cluster mode, all keys must hash to the same slot.
+   * Routes by the first key.
+   */
+  def unlinkMany(keys: NonEmptyList[I]): F[Long]
 }
 
 /**
@@ -612,6 +668,37 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
       router.send(NonEmptyList.of(toBS("STRLEN"), encodedKey), Some(encodedKey)),
       {
         case number: Value.RLong => number.value
+      }
+    )
+  }
+
+  override def mget(keys: NonEmptyList[I]): F[List[Option[O]]] = {
+    val encodedKeys = keys.map(encode)
+    val args = NonEmptyList(toBS("MGET"), encodedKeys.toList)
+    expect(
+      router.send(args, Some(encodedKeys.head)),
+      {
+        case Value.RArray(items) =>
+          items.map {
+            case Value.RNull               => Option.empty
+            case result: Value.RBulkString => decoder.decode(result).toOption
+            case _                         => Option.empty
+          }
+      }
+    )
+  }
+
+  override def mset(pairs: NonEmptyList[(I, I)]): F[Boolean] = {
+    val encodedPairs = pairs.map { case (k, v) => (encode(k), encode(v)) }
+    val firstKey = encodedPairs.head._1
+    val args = NonEmptyList(
+      toBS("MSET"),
+      encodedPairs.toList.flatMap { case (k, v) => List(k, v) }
+    )
+    expect(
+      router.send(args, Some(firstKey)),
+      {
+        case simple: Value.RString => simple.value == "OK"
       }
     )
   }
@@ -987,6 +1074,39 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     )
   }
 
+  override def sDiff(keys: NonEmptyList[I]): F[List[O]] = {
+    val encodedKeys = keys.map(encode)
+    val args = NonEmptyList(toBS("SDIFF"), encodedKeys.toList)
+    expect(
+      router.send(args, Some(encodedKeys.head)),
+      {
+        case Value.RArray(items) => decodeList(items)
+      }
+    )
+  }
+
+  override def sInter(keys: NonEmptyList[I]): F[List[O]] = {
+    val encodedKeys = keys.map(encode)
+    val args = NonEmptyList(toBS("SINTER"), encodedKeys.toList)
+    expect(
+      router.send(args, Some(encodedKeys.head)),
+      {
+        case Value.RArray(items) => decodeList(items)
+      }
+    )
+  }
+
+  override def sUnion(keys: NonEmptyList[I]): F[List[O]] = {
+    val encodedKeys = keys.map(encode)
+    val args = NonEmptyList(toBS("SUNION"), encodedKeys.toList)
+    expect(
+      router.send(args, Some(encodedKeys.head)),
+      {
+        case Value.RArray(items) => decodeList(items)
+      }
+    )
+  }
+
   // --- Sorted set commands ---
 
   override def zCard(key: I): F[Long] = {
@@ -1252,12 +1372,34 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     )
   }
 
+  override def delMany(keys: NonEmptyList[I]): F[Long] = {
+    val encodedKeys = keys.map(encode)
+    val args = NonEmptyList(toBS("DEL"), encodedKeys.toList)
+    expect(
+      router.send(args, Some(encodedKeys.head)),
+      {
+        case number: Value.RLong => number.value
+      }
+    )
+  }
+
   override def exists(key: I): F[Boolean] = {
     val encodedKey = encode(key)
     expect(
       router.send(NonEmptyList.of(toBS("EXISTS"), encodedKey), Some(encodedKey)),
       {
         case number: Value.RLong => number.value != 0
+      }
+    )
+  }
+
+  override def existsMany(keys: NonEmptyList[I]): F[Long] = {
+    val encodedKeys = keys.map(encode)
+    val args = NonEmptyList(toBS("EXISTS"), encodedKeys.toList)
+    expect(
+      router.send(args, Some(encodedKeys.head)),
+      {
+        case number: Value.RLong => number.value
       }
     )
   }
@@ -1397,6 +1539,17 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     )
   }
 
+  override def touchMany(keys: NonEmptyList[I]): F[Long] = {
+    val encodedKeys = keys.map(encode)
+    val args = NonEmptyList(toBS("TOUCH"), encodedKeys.toList)
+    expect(
+      router.send(args, Some(encodedKeys.head)),
+      {
+        case number: Value.RLong => number.value
+      }
+    )
+  }
+
   override def ttl(key: I): F[Long] = {
     val encodedKey = encode(key)
     expect(
@@ -1411,6 +1564,17 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     val encodedKey = encode(key)
     expect(
       router.send(NonEmptyList.of(toBS("UNLINK"), encodedKey), Some(encodedKey)),
+      {
+        case number: Value.RLong => number.value
+      }
+    )
+  }
+
+  override def unlinkMany(keys: NonEmptyList[I]): F[Long] = {
+    val encodedKeys = keys.map(encode)
+    val args = NonEmptyList(toBS("UNLINK"), encodedKeys.toList)
+    expect(
+      router.send(args, Some(encodedKeys.head)),
       {
         case number: Value.RLong => number.value
       }
