@@ -56,10 +56,18 @@ private[scadis] class ClusterClientImpl[F[_]: Async, I, O](
    * Falls back to MOVED redirects if the slot map is stale, and to
    * mainAddress-based routing if the cluster is still converging
    * (CLUSTERDOWN) or the slot map has no entry for this slot.
+   *
+   * If the connection is evicted mid-send (ConnectionClosedException),
+   * retries via the updated slot map — same pattern as MOVED redirects.
+   * This handles the case where refresh() evicts a connection while a
+   * command is in-flight on it. The slot map has already been updated
+   * by the time eviction happens, so the retry naturally routes to the
+   * new master.
    */
   private def rawToSlot(
       arguments: NonEmptyList[Value.RBulkString],
-      key: Value.RBulkString
+      key: Value.RBulkString,
+      redirectsLeft: Int = MaxRedirects
   ): F[Value] = {
     val slot = Cluster.keyToSlot(key.value)
     for {
@@ -69,21 +77,28 @@ private[scadis] class ClusterClientImpl[F[_]: Async, I, O](
           // Slot map has no entry — fall back to mainAddress + MOVED
           rawToAddress(arguments)
         case Right(someClient) =>
-          for {
-            sendResult <- someClient.send(arguments)
-            finalResult <- sendResult match {
-              case ClusterClient.MovedMatch(moved) =>
-                val newAddressString = s"${moved.host.getOrElse(mainAddress.host.toString())}:${moved.port}"
-                Async[F].fromOption(
-                  SocketAddress.fromString(newAddressString),
-                  new IllegalStateException(s"Could not parse MOVED: $moved")
-                ).flatMap(newAddress => rawToAddress(arguments, Some(newAddress)))
-              case Value.RError(msg) if msg.contains("CLUSTERDOWN") =>
-                // Cluster still converging — fall back to mainAddress + MOVED
-                rawToAddress(arguments)
-              case _ => Async[F].pure(sendResult)
-            }
-          } yield finalResult
+          someClient.send(arguments).attempt.flatMap {
+            case Left(_: Connection.ConnectionClosedException) if redirectsLeft > 0 =>
+              // Connection was evicted mid-send (e.g. refresh() removed the
+              // master). The slot map is already updated, so retrying will
+              // route to the new master. Same pattern as MOVED redirects.
+              rawToSlot(arguments, key, redirectsLeft - 1)
+            case Left(e) =>
+              Async[F].raiseError(e)
+            case Right(sendResult) =>
+              sendResult match {
+                case ClusterClient.MovedMatch(moved) =>
+                  val newAddressString = s"${moved.host.getOrElse(mainAddress.host.toString())}:${moved.port}"
+                  Async[F].fromOption(
+                    SocketAddress.fromString(newAddressString),
+                    new IllegalStateException(s"Could not parse MOVED: $moved")
+                  ).flatMap(newAddress => rawToAddress(arguments, Some(newAddress)))
+                case Value.RError(msg) if msg.contains("CLUSTERDOWN") =>
+                  // Cluster still converging — fall back to mainAddress + MOVED
+                  rawToAddress(arguments)
+                case _ => Async[F].pure(sendResult)
+              }
+          }
       }
     } yield value
   }

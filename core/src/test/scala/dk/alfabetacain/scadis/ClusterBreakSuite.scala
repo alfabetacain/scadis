@@ -726,7 +726,7 @@ class ClusterBreakSuite extends CatsEffectSuite {
   // only after this push, witness the retried write before pushing there.
   // ===========================================================================
 
-  test("BUG: in-flight command on an evicted connection is dropped — caller gets ConnectionClosedException instead of a retry on the new master".ignore) {
+  test("FIXED: in-flight command on an evicted connection is retried on the new master") {
     val main = addr(7000) // mainAddress doubles as the NEW master after the refresh
     val x = addr(7001)     // old master, evicted by the refresh
     makeHarness(main).use { h =>
@@ -755,13 +755,9 @@ class ClusterBreakSuite extends CatsEffectSuite {
           case Outcome.Succeeded(fa) =>
             fa.map(res => assertEquals(res, Some("value-5")))
           case Outcome.Errored(e) =>
-            IO(fail(
-              s"BUG: in-flight command dropped on eviction — caller got $e instead of the value. " +
-                "evictStaleConnections cancels the connection fiber, whose shutdown fails all in-flight " +
-                "sends with ConnectionClosedException, and ClusterClient has no retry/fallback for that error."
-            ))
+            IO(fail(s"caller got error instead of the value: $e"))
           case Outcome.Canceled() =>
-            IO(fail("BUG: caller was unexpectedly canceled"))
+            IO(fail("caller was unexpectedly canceled"))
         }
       } yield ()
     }
