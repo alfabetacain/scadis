@@ -28,7 +28,7 @@ class ConnectionSuite extends CatsEffectSuite {
       redis: RedisContainer,
       autoReconnect: Boolean,
       maxPending: Int = 10
-  ): Resource[IO, Client[IO, String, String]] = {
+  ): Resource[IO, RedisClientImpl[IO, String, String]] = {
     val address = SocketAddress(
       host"localhost",
       Port.fromString(redis.getRedisPort().toString).get
@@ -38,7 +38,7 @@ class ConnectionSuite extends CatsEffectSuite {
       autoReconnect,
       maxPending
     ).map { conn =>
-      new ClientImpl[IO, String, String](conn, Codec.utf8Codec, Codec.utf8Codec)
+      new RedisClientImpl[IO, String, String](new SingleNodeRouter(conn), Codec.utf8Codec, Codec.utf8Codec)
     }
   }
 

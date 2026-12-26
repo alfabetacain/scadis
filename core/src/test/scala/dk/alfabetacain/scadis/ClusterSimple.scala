@@ -17,7 +17,7 @@ import fs2.io.net.Network
 import org.typelevel.log4cats.Logger
 
 /**
- * Trivially correct reference implementation of ClusterClient.
+ * Trivially correct reference implementation of RedisClient for cluster.
  *
  * No shared state, no connection caching, no slot map, no background
  * fibers. Each operation:
@@ -43,9 +43,9 @@ object ClusterSimple {
       mainAddress: SocketAddress[Host],
       encoder: Encoder[I],
       decoder: Decoder[O]
-  ): Resource[F, ClusterClient[F, I, O]] = {
+  ): Resource[F, RedisClient[F, I, O] with RawCommands[F]] = {
     Resource.pure {
-      new ClusterClient[F, I, O] {
+      new RedisClient[F, I, O] with RawCommands[F] {
 
         private def encode(input: I): Value.RBulkString = encoder.encode(input)
 

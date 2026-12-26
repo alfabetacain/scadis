@@ -207,9 +207,9 @@ class ConnectionPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite
     case Impl.Default => Connection.make[IO](connect, autoReconnect, maxPending)
   }
 
-  private def makeClient(redis: RedisContainer, impl: Impl): Resource[IO, Client[IO, String, String]] =
+  private def makeClient(redis: RedisContainer, impl: Impl): Resource[IO, RedisClientImpl[IO, String, String]] =
     makeConnection(redisConnect(redis), impl).map { conn =>
-      new ClientImpl[IO, String, String](conn, Codec.utf8Codec, Codec.utf8Codec)
+      new RedisClientImpl[IO, String, String](new SingleNodeRouter(conn), Codec.utf8Codec, Codec.utf8Codec)
     }
 
   private def fixedSocket(fake: FakeSocket): Resource[IO, Socket[IO]] =
@@ -298,7 +298,7 @@ class ConnectionPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite
 
   /** Interpret an operation sequence sequentially against one client.
     * `prefix` namespaces the keys so implementations can share one Redis. */
-  private def interpret(client: Client[IO, String, String], prefix: String, op: Op): IO[OpResult] = op match {
+  private def interpret(client: RedisClientImpl[IO, String, String], prefix: String, op: Op): IO[OpResult] = op match {
     case Op.OpSet(k, v) => client.set(prefix + k, v).map(OpResult.SetR(_))
     case Op.OpGet(k)    => client.get(prefix + k).map(OpResult.GetR(_))
     case Op.OpPing      => client.ping().map(OpResult.PingR(_))

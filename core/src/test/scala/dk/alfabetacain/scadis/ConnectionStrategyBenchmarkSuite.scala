@@ -33,7 +33,7 @@ class ConnectionStrategyBenchmarkSuite extends CatsEffectSuite {
     case Pipelined, Sequential, Simple
   }
 
-  private def makeClient(redis: RedisContainer, strategy: Strategy): Resource[IO, Client[IO, String, String]] = {
+  private def makeClient(redis: RedisContainer, strategy: Strategy): Resource[IO, RedisClientImpl[IO, String, String]] = {
     val address = SocketAddress(
       host"localhost",
       Port.fromString(redis.getRedisPort().toString).get
@@ -45,7 +45,7 @@ class ConnectionStrategyBenchmarkSuite extends CatsEffectSuite {
       case Strategy.Simple      => ConnectionSimple.make[IO](connect)
     }
     connResource.map { conn =>
-      new ClientImpl[IO, String, String](conn, Codec.utf8Codec, Codec.utf8Codec)
+      new RedisClientImpl[IO, String, String](new SingleNodeRouter(conn), Codec.utf8Codec, Codec.utf8Codec)
     }
   }
 

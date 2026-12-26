@@ -34,7 +34,7 @@ class ConnectionComparisonSuite extends CatsEffectSuite {
     case Simple, Default
   }
 
-  private def makeClient(redis: RedisContainer, impl: Impl): Resource[IO, Client[IO, String, String]] = {
+  private def makeClient(redis: RedisContainer, impl: Impl): Resource[IO, RedisClientImpl[IO, String, String]] = {
     val address = SocketAddress(
       host"localhost",
       Port.fromString(redis.getRedisPort().toString).get
@@ -45,13 +45,13 @@ class ConnectionComparisonSuite extends CatsEffectSuite {
       case Impl.Default => Connection.make[IO](connect, autoReconnect = false)
     }
     connResource.map { conn =>
-      new ClientImpl[IO, String, String](conn, Codec.utf8Codec, Codec.utf8Codec)
+      new RedisClientImpl[IO, String, String](new SingleNodeRouter(conn), Codec.utf8Codec, Codec.utf8Codec)
     }
   }
 
   // Run the same scenario (with pre-generated data) against both
   // implementations and verify identical results.
-  private def compareAll[A](scenario: Client[IO, String, String] => IO[A]): IO[Unit] = {
+  private def compareAll[A](scenario: RedisClientImpl[IO, String, String] => IO[A]): IO[Unit] = {
     val redis = redisFixture()
     Impl.values.toList.traverse { impl =>
       makeClient(redis, impl).use { client =>

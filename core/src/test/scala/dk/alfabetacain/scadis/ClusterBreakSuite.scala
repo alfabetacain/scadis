@@ -227,8 +227,8 @@ class ClusterBreakSuite extends CatsEffectSuite {
       )
     } yield ClusterHarness(cluster, conns, sm, network, mainConn)
 
-  private def makeClient(h: ClusterHarness, mainAddress: SocketAddress[Host]): ClusterClientImpl[IO, String, String] =
-    new ClusterClientImpl[IO, String, String](mainAddress, Codec.utf8Codec, Codec.utf8Codec, h.cluster)
+  private def makeClient(h: ClusterHarness, mainAddress: SocketAddress[Host]): RedisClientImpl[IO, String, String] =
+    new RedisClientImpl[IO, String, String](new ClusterRouter(h.cluster, mainAddress), Codec.utf8Codec, Codec.utf8Codec)
 
   /**
    * Waits until the connection entry for `a` is visible and its fiber
@@ -771,7 +771,7 @@ class ClusterBreakSuite extends CatsEffectSuite {
 
   private def realCluster(
       main: SocketAddress[Host]
-  ): Resource[IO, (ClusterImpl[IO], ClusterClientImpl[IO, String, String])] =
+  ): Resource[IO, (ClusterImpl[IO], RedisClientImpl[IO, String, String])] =
     for {
       sup <- Supervisor[IO]
       conns <- Resource.eval(Ref.of[IO, Map[SocketAddress[Host], Cluster.ConnectionEntry[IO]]](Map.empty))
@@ -780,7 +780,7 @@ class ClusterBreakSuite extends CatsEffectSuite {
       cluster = new ClusterImpl[IO](sup, conns, sm, mainConn, main, autoReconnect = true)(
         using summon[Async[IO]], summon[Parallel[IO]], summon[Logger[IO]], summon[Network[IO]]
       )
-      client = new ClusterClientImpl[IO, String, String](main, Codec.utf8Codec, Codec.utf8Codec, cluster)
+      client = new RedisClientImpl[IO, String, String](new ClusterRouter(cluster, main), Codec.utf8Codec, Codec.utf8Codec)
     } yield (cluster, client)
 
   test("real cluster: concurrent get/set with concurrent refreshes — nothing dropped, no hangs, no unexpected errors") {

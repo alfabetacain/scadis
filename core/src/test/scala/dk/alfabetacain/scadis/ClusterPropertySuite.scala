@@ -50,6 +50,8 @@ import scala.concurrent.duration.*
  */
 class ClusterPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite {
 
+  private type TestClient = RedisClient[IO, String, String] with RawCommands[IO]
+
   private val clusterFixture = ResourceSuiteLocalFixture("redis-cluster", RedisClusterContainer.make())
 
   override def munitFixtures = List(clusterFixture)
@@ -71,28 +73,25 @@ class ClusterPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite {
     SocketAddress(host"localhost", Port.fromString(container.getRedisPort().toString).get)
 
   /** Production client: shared Cluster state, cached connections, slot map. */
-  private def prodClient(address: SocketAddress[Host]): Resource[IO, ClusterClient[IO, String, String]] =
-    ClusterClient.make[IO, String, String](
-      address,
-      ClusterClient.Config(autoReconnect = false),
-      Codec.utf8Codec,
-      Codec.utf8Codec,
-    )
+  private def prodClient(address: SocketAddress[Host]): Resource[IO, TestClient] =
+    Cluster.make[IO](address, autoReconnect = false).map { cluster =>
+      new RedisClientImpl[IO, String, String](new ClusterRouter(cluster, address), Codec.utf8Codec, Codec.utf8Codec)
+    }
 
   /** Reference client: fresh connection per operation, no shared state. */
-  private def simpleClient(address: SocketAddress[Host]): Resource[IO, ClusterClient[IO, String, String]] =
+  private def simpleClient(address: SocketAddress[Host]): Resource[IO, TestClient] =
     ClusterSimple.make[IO, String, String](address, Codec.utf8Codec, Codec.utf8Codec)
 
   /**
    * Production client built on an explicitly managed [[Cluster]], so tests can
-   * drive `refresh` directly. `ClusterClientImpl` is `private[scadis]` and this
+   * drive `refresh` directly. `RedisClientImpl` is `private[scadis]` and this
    * suite lives in the same package.
    */
   private def prodClientWithCluster(
       address: SocketAddress[Host]
-  ): Resource[IO, (Cluster[IO], ClusterClient[IO, String, String])] =
+  ): Resource[IO, (Cluster[IO], TestClient)] =
     Cluster.make[IO](address, autoReconnect = false).map { cluster =>
-      val client = new ClusterClientImpl[IO, String, String](address, Codec.utf8Codec, Codec.utf8Codec, cluster)
+      val client = new RedisClientImpl[IO, String, String](new ClusterRouter(cluster, address), Codec.utf8Codec, Codec.utf8Codec)
       (cluster: Cluster[IO], client)
     }
 
@@ -259,7 +258,7 @@ class ClusterPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite {
     case Right(v)  => Right(v)
   }
 
-  private def interpret(client: ClusterClient[IO, String, String], prefix: String, op: Op): IO[OpResult] =
+  private def interpret(client: TestClient, prefix: String, op: Op): IO[OpResult] =
     op match {
       case Op.OpSet(k, v) => client.set(prefix + k, v).map(OpResult.SetR(_))
       case Op.OpGet(k)    => client.get(prefix + k).map(OpResult.GetR(_))
@@ -276,7 +275,7 @@ class ClusterPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite {
 
   /** Run a sequence, capturing per-op outcomes (including failures) as values. */
   private def runSequence(
-      client: ClusterClient[IO, String, String],
+      client: TestClient,
       prefix: String,
       ops: List[Op]
   ): IO[List[Comparable]] =
@@ -634,7 +633,7 @@ class ClusterPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite {
     * node (proven by probe), so every raw() call must follow a MOVED redirect;
     * `localKey` is served by the main node (no redirect baseline). */
   private def movedScript(
-      client: ClusterClient[IO, String, String],
+      client: TestClient,
       movedKey: String,
       localKey: String
   ): IO[MovedScriptResult] =
@@ -705,7 +704,7 @@ class ClusterPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite {
 
   // === comparison: error handling ==================================================
 
-  private type ClientRun = ClusterClient[IO, String, String] => IO[Value]
+  private type ClientRun = TestClient => IO[Value]
 
   test("comparison: error responses are identical between Cluster and ClusterSimple") {
     val redis   = clusterFixture()
@@ -721,31 +720,31 @@ class ClusterPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite {
         (
           "unknown command",
           "unknown command",
-          (c: ClusterClient[IO, String, String]) => c.raw(NonEmptyList.of(bs("NOSUCHCOMMAND"), bs("arg1")))
+          (c: TestClient) => c.raw(NonEmptyList.of(bs("NOSUCHCOMMAND"), bs("arg1")))
         ),
         (
           "wrong argument count",
           "wrong number of arguments",
-          (c: ClusterClient[IO, String, String]) => c.raw(NonEmptyList.of(bs("GET")))
+          (c: TestClient) => c.raw(NonEmptyList.of(bs("GET")))
         ),
         (
           "INCR on non-numeric value (via MOVED)",
           "not an integer",
-          (c: ClusterClient[IO, String, String]) =>
+          (c: TestClient) =>
             c.raw(NonEmptyList.of(bs("SET"), bs(movedKey), bs("notanumber"))) *>
               c.raw(NonEmptyList.of(bs("INCR"), bs(movedKey)))
         ),
         (
           "WRONGTYPE on string key (via MOVED)",
           "WRONGTYPE",
-          (c: ClusterClient[IO, String, String]) =>
+          (c: TestClient) =>
             c.raw(NonEmptyList.of(bs("SET"), bs(movedKey), bs("str"))) *>
               c.raw(NonEmptyList.of(bs("LPUSH"), bs(movedKey), bs("x")))
         ),
         (
           "CROSSSLOT MGET",
           "CROSSSLOT",
-          (c: ClusterClient[IO, String, String]) =>
+          (c: TestClient) =>
             c.raw(NonEmptyList.of(bs("MGET"), bs(crossKeys(0)), bs(crossKeys(1))))
         )
       )
@@ -860,7 +859,7 @@ class ClusterPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite {
   /** Deterministic per-fiber workload: each fiber only touches its own keys, so
     * every assertion holds for every possible schedule. */
   private def fiberWork(
-      client: ClusterClient[IO, String, String],
+      client: TestClient,
       ns: String,
       runId: String,
       fiber: Int,

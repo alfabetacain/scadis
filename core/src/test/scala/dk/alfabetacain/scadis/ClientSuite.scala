@@ -33,17 +33,17 @@ class ClientSuite extends CatsEffectSuite {
   private def connection(
       redis: RedisContainer,
       autoReconnect: Boolean = true,
-  ): Resource[IO, Client[IO, String, String]] = {
-    for {
-      connection <- Client.make[IO, String, String](
-        Network[IO].client(
-          SocketAddress(host"localhost", Port.fromString(redis.getRedisPort().toString).get)
-        ),
-        Client.Config(autoReconnect),
-        Codec.utf8Codec,
-        Codec.utf8Codec,
-      )
-    } yield connection
+  ): Resource[IO, RedisClientImpl[IO, String, String]] = {
+    val address = SocketAddress(
+      host"localhost",
+      Port.fromString(redis.getRedisPort().toString).get
+    )
+    Connection.make[IO](
+      Network[IO].connect(address),
+      autoReconnect
+    ).map { conn =>
+      new RedisClientImpl[IO, String, String](new SingleNodeRouter(conn), Codec.utf8Codec, Codec.utf8Codec)
+    }
   }
 
   private def asString(input: Value): Either[String, String] = {

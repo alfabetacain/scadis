@@ -27,7 +27,7 @@ class ClusterSuite extends CatsEffectSuite {
   private def connection(
       redis: RedisClusterContainer,
       autoReconnect: Boolean = true,
-  ): Resource[IO, ClusterClient[IO, String, String]] = {
+  ): Resource[IO, RedisClient[IO, String, String]] = {
     for {
       connection <- ClusterClient.make[IO, String, String](
         SocketAddress(host"localhost", Port.fromString(redis.getRedisPort().toString).get),

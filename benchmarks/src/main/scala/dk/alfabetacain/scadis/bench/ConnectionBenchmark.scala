@@ -34,7 +34,7 @@ class ConnectionBenchmark {
   private given Logger[IO] = Slf4jLogger.getLogger[IO]
 
   private var redis: BenchRedisContainer = _
-  private var client: Client[IO, String, String] = _
+  private var client: RedisClient[IO, String, String] = _
   private var releaseClient: IO[Unit] = _
   private var runtime: IORuntime = _
 
@@ -54,7 +54,7 @@ class ConnectionBenchmark {
     val connResource = Connection.make[IO](connect, autoReconnect = false, maxPending = concurrency * 4)
 
     val allocated = connResource.map { conn =>
-      new ClientImpl[IO, String, String](conn, Codec.utf8Codec, Codec.utf8Codec)
+      new RedisClientImpl[IO, String, String](new SingleNodeRouter(conn), Codec.utf8Codec, Codec.utf8Codec)
     }.allocated.unsafeRunSync()(using runtime)
 
     client = allocated._1
@@ -88,7 +88,7 @@ class ConnectionLatencyBenchmark {
   private given Logger[IO] = Slf4jLogger.getLogger[IO]
 
   private var redis: BenchRedisContainer = _
-  private var client: Client[IO, String, String] = _
+  private var client: RedisClient[IO, String, String] = _
   private var releaseClient: IO[Unit] = _
   private var runtime: IORuntime = _
 
@@ -108,7 +108,7 @@ class ConnectionLatencyBenchmark {
     val connResource = Connection.make[IO](connect, autoReconnect = false)
 
     val allocated = connResource.map { conn =>
-      new ClientImpl[IO, String, String](conn, Codec.utf8Codec, Codec.utf8Codec)
+      new RedisClientImpl[IO, String, String](new SingleNodeRouter(conn), Codec.utf8Codec, Codec.utf8Codec)
     }.allocated.unsafeRunSync()(using runtime)
 
     client = allocated._1
