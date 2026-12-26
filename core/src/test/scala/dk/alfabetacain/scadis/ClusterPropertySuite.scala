@@ -366,10 +366,13 @@ class ClusterPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite {
             ReferenceCrc16.crc16(k),
             s"crc16 disagrees with independent reference for ${k.toList}"
           )
+          // keyToSlot applies hash-tag extraction before CRC16.
+          // The reference must do the same.
+          val tagExtracted = Cluster.hashTag(k)
           assertEquals(
             slot,
-            ReferenceCrc16.crc16(k) % Cluster.HashSlotCount,
-            s"keyToSlot disagrees with independent reference for ${k.toList}"
+            ReferenceCrc16.crc16(tagExtracted) % Cluster.HashSlotCount,
+            s"keyToSlot disagrees with independent reference for ${k.toList} (tag-extraction: ${tagExtracted.toList})"
           )
         }
       }
@@ -431,7 +434,7 @@ class ClusterPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite {
     }
   }
 
-  test("characterization: hash-tag keys — keyToSlot ignores {tags} where Redis honors them, but both clients still agree end-to-end") {
+  test("hash-tag keys: keyToSlot extracts {tag} substring, matching Redis CLUSTER KEYSLOT") {
     val redis   = clusterFixture()
     val address = clusterAddress(redis)
     val tagKey  = "foo{bar}zap"
@@ -445,15 +448,15 @@ class ClusterPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite {
       tagSlot    = Cluster.keyToSlot("bar".getBytes(StandardCharsets.UTF_8))
       _ <- IO {
         assertEquals(redisSlot, tagSlot, "Redis should hash only the {bar} substring for 'foo{bar}zap'")
-        assert(
-          scadisSlot != redisSlot,
-          s"keyToSlot('$tagKey') = $scadisSlot unexpectedly matches the Redis slot $redisSlot — " +
-            "hash tags may now be supported; update this characterization test"
+        assertEquals(
+          scadisSlot,
+          redisSlot,
+          s"keyToSlot('$tagKey') = $scadisSlot should match Redis slot $redisSlot (hash-tag support)"
         )
       }
-      // End-to-end: the production client routes by its (tag-unaware) slot and
-      // recovers via the MOVED fallback; the reference client always asks the
-      // main node first. Both must return identical, correct results.
+      // End-to-end: both clients must return identical, correct results.
+      // With hash-tag support, the production client routes directly to the
+      // correct node — no MOVED round trip needed.
       key = s"$runId-$tagKey"
       prodResult <- prodClient(address).use { c =>
         for {

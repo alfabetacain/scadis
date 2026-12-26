@@ -124,6 +124,13 @@ private[scadis] class ClusterClientImpl[F[_]: Async, I, O](
             s"Too many MOVED redirects (max $MaxRedirects). Last redirect: $moved"
           )
         )
+      case Value.RError(msg) if msg.contains("CLUSTERDOWN") =>
+        // Both the slot master and mainAddress returned CLUSTERDOWN.
+        // Surface a clear error instead of letting it fall through to
+        // the caller's response parser as "unparsable response".
+        Async[F].raiseError(
+          new IllegalStateException(s"Cluster is down: $msg")
+        )
       case _ =>
         Async[F].pure(sendResult)
     }

@@ -196,9 +196,37 @@ object Cluster {
     crc
   }
 
-  /** Maps a key to its Redis Cluster hash slot (0-16383). */
+  /** Maps a key to its Redis Cluster hash slot (0-16383).
+    * Supports hash tags: if the key contains `{...}` with at least one
+    * character between the first `{` and the first `}` after it, only
+    * that substring is hashed. Otherwise the whole key is hashed.
+    * See https://redis.io/docs/latest/operate/oss_and_stack/management/scaling/#hash-tags
+    */
   def keyToSlot(key: Array[Byte]): Int = {
-    crc16(key) % HashSlotCount
+    crc16(hashTag(key)) % HashSlotCount
+  }
+
+  /** Extract the hash-tag substring per Redis rules:
+    * - Find the first `{` byte
+    * - Find the first `}` byte after it
+    * - If both exist and there's at least one byte between them,
+    *   return the substring between the braces
+    * - Otherwise return the whole key unchanged
+    *
+    * Examples:
+    *   "foo{bar}zap"  → "bar"
+    *   "foo{}{bar}"   → "foo{}{bar}"  (empty tag — whole key)
+    *   "foo{bar"      → "foo{bar"     (no closing brace — whole key)
+    *   "foo{{bar}}zap" → "{bar"       (first `{` to first `}`)
+    */
+  private[scadis] def hashTag(key: Array[Byte]): Array[Byte] = {
+    val openIdx = key.indexOf('{'.toByte)
+    if (openIdx < 0) key
+    else {
+      val closeIdx = key.indexOf('}'.toByte, openIdx + 1)
+      if (closeIdx < 0 || closeIdx == openIdx + 1) key
+      else key.slice(openIdx + 1, closeIdx)
+    }
   }
 
   final case class Node(host: Option[Host], port: Int, nodeId: String)
