@@ -1,7 +1,7 @@
 package dk.alfabetacain.scadis
 
 import dk.alfabetacain.scadis.Cluster.{crc16, keyToSlot, parseNode, parseSlot, Node, Slot, SlotMap}
-import dk.alfabetacain.scadis.ClusterClient.MovedMatch
+import dk.alfabetacain.scadis.ClusterClient.{AskMatch, MovedMatch}
 import dk.alfabetacain.scadis.parser.Value
 import munit.FunSuite
 
@@ -85,6 +85,55 @@ class ClusterParsingSuite extends FunSuite {
     assertEquals(MovedMatch.unapply(Value.RError("MOVED abc 127.0.0.1:6381")), None)
     assertEquals(MovedMatch.unapply(Value.RError("MOVED 1234 127.0.0.1")), None)
     assertEquals(MovedMatch.unapply(Value.RError("MOVED 1234 127.0.0.1:abc")), None)
+  }
+
+  // === ASK parsing (cats-parse) ===
+
+  test("AskMatch: parses IPv4 ASK error") {
+    val err = Value.RError("ASK 3999 127.0.0.1:6381")
+    AskMatch.unapply(err) match {
+      case Some(ask) =>
+        assertEquals(ask.hash, 3999)
+        assertEquals(ask.host, Some("127.0.0.1"))
+        assertEquals(ask.port, 6381)
+      case None => fail("Expected ASK to parse")
+    }
+  }
+
+  test("AskMatch: parses IPv6 bracketed ASK error") {
+    val err = Value.RError("ASK 1234 [::1]:6379")
+    AskMatch.unapply(err) match {
+      case Some(ask) =>
+        assertEquals(ask.hash, 1234)
+        assertEquals(ask.host, Some("[::1]"))
+        assertEquals(ask.port, 6379)
+      case None => fail("Expected ASK to parse")
+    }
+  }
+
+  test("AskMatch: parses empty host") {
+    val err = Value.RError("ASK 0 :6379")
+    AskMatch.unapply(err) match {
+      case Some(ask) =>
+        assertEquals(ask.hash, 0)
+        assertEquals(ask.host, None)
+        assertEquals(ask.port, 6379)
+      case None => fail("Expected ASK to parse")
+    }
+  }
+
+  test("AskMatch: rejects non-ASK errors and cross-matching with MOVED") {
+    assertEquals(AskMatch.unapply(Value.RError("ERR unknown command")), None)
+    assertEquals(AskMatch.unapply(Value.RError("MOVED 1234 127.0.0.1:6381")), None)
+    assertEquals(AskMatch.unapply(Value.RString("ASK 1234 127.0.0.1:6381")), None)
+    assertEquals(MovedMatch.unapply(Value.RError("ASK 1234 127.0.0.1:6381")), None)
+  }
+
+  test("AskMatch: rejects malformed ASK") {
+    assertEquals(AskMatch.unapply(Value.RError("ASK")), None)
+    assertEquals(AskMatch.unapply(Value.RError("ASK abc 127.0.0.1:6381")), None)
+    assertEquals(AskMatch.unapply(Value.RError("ASK 1234 127.0.0.1")), None)
+    assertEquals(AskMatch.unapply(Value.RError("ASK 1234 127.0.0.1:abc")), None)
   }
 
   // === parseSlot with replicas ===

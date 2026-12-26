@@ -189,7 +189,7 @@ object Connection {
             // For asking items, ASKING + command go out in a single write so
             // no other fiber's command can interleave between them.
             val bytes =
-              if (item.asking) encodeRaw(AskingCmd) ++ encode(item)
+              if (item.asking) encodeCmd(AskingCmd) ++ encode(item)
               else encode(item)
             Async[F].uncancelable { poll =>
               poll(socket.write(Chunk.array(bytes)))
@@ -207,10 +207,10 @@ object Connection {
   }
 
   private def encode[F[_]](item: QueueItem[F]): Array[Byte] = {
-    Value.combined.encode(item.cmd).toOption.get.toByteArray
+    encodeCmd(item.cmd)
   }
 
-  private def encodeRaw(cmd: Value.RArray): Array[Byte] = {
+  private def encodeCmd(cmd: Value.RArray): Array[Byte] = {
     Value.combined.encode(cmd).toOption.get.toByteArray
   }
 

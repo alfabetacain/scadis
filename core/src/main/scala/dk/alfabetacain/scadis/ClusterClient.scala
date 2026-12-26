@@ -93,10 +93,16 @@ private[scadis] class ClusterClientImpl[F[_]: Async, I, O](
                     SocketAddress.fromString(newAddressString),
                     new IllegalStateException(s"Could not parse MOVED: $moved")
                   ).flatMap(newAddress => rawToAddress(arguments, Some(newAddress)))
-                case ClusterClient.AskMatch(ask) =>
+                case ClusterClient.AskMatch(ask) if redirectsLeft > 0 =>
                   // Temporary redirect during slot migration. Send with
                   // ASKING flag to the target node. Slot map NOT updated.
-                  handleAsk(ask, arguments, mainAddress.host)
+                  handleAsk(ask, arguments, mainAddress.host, redirectsLeft)
+                case ClusterClient.AskMatch(ask) =>
+                  Async[F].raiseError(
+                    new IllegalStateException(
+                      s"Too many redirects (max $MaxRedirects). Last ASK: $ask"
+                    )
+                  )
                 case Value.RError(msg) if msg.contains("CLUSTERDOWN") =>
                   // Cluster still converging — fall back to mainAddress + MOVED
                   rawToAddress(arguments)
@@ -111,20 +117,40 @@ private[scadis] class ClusterClientImpl[F[_]: Async, I, O](
     * ASKING flag prepended. ASK is temporary (slot migration) — the slot map
     * is NOT updated. The connection's sendAsking prepends ASKING on the wire
     * and the reader skips the ASKING +OK response.
+    *
+    * The result is routed back through handleMoved so further redirects
+    * (MOVED/ASK/CLUSTERDOWN) from the ASK target are followed, with the
+    * redirect budget decremented. On ConnectionClosedException (the target's
+    * connection was evicted mid-send), a fresh connection is obtained and
+    * the send retried once.
     */
   private def handleAsk(
       ask: ClusterClient.Moved,
       arguments: NonEmptyList[Value.RBulkString],
-      fallbackHost: Host
+      fallbackHost: Host,
+      redirectsLeft: Int
   ): F[Value] = {
     val newAddressString = s"${ask.host.getOrElse(fallbackHost.toString)}:${ask.port}"
     Async[F].fromOption(
       SocketAddress.fromString(newAddressString),
       new IllegalStateException(s"Could not parse ASK: $ask")
     ).flatMap { newAddress =>
-      cluster.getConnectionFromAddress(newAddress).flatMap { conn =>
-        conn.sendAsking(arguments)
-      }
+      def sendWithRetry(attemptsLeft: Int): F[Value] =
+        cluster.getConnectionFromAddress(newAddress).flatMap { conn =>
+          conn.sendAsking(arguments).attempt.flatMap {
+            case Left(_: Connection.ConnectionClosedException) if attemptsLeft > 0 =>
+              // Target's connection was evicted mid-send (e.g. refresh()
+              // removed it — it's not a master yet). Get a fresh connection
+              // (the cache entry was removed by eviction) and retry.
+              sendWithRetry(attemptsLeft - 1)
+            case Left(e) => Async[F].raiseError(e)
+            case Right(result) =>
+              // Route through handleMoved so further redirects from the
+              // ASK target are followed with the remaining budget.
+              handleMoved(result, newAddress, arguments, redirectsLeft - 1)
+          }
+        }
+      sendWithRetry(attemptsLeft = 1)
     }
   }
 
@@ -149,9 +175,15 @@ private[scadis] class ClusterClientImpl[F[_]: Async, I, O](
             s"Too many MOVED redirects (max $MaxRedirects). Last redirect: $moved"
           )
         )
-      case ClusterClient.AskMatch(ask) =>
+      case ClusterClient.AskMatch(ask) if redirectsLeft > 0 =>
         // Temporary redirect during slot migration. Send with ASKING flag.
-        handleAsk(ask, arguments, usedAddress.host)
+        handleAsk(ask, arguments, usedAddress.host, redirectsLeft)
+      case ClusterClient.AskMatch(ask) =>
+        Async[F].raiseError(
+          new IllegalStateException(
+            s"Too many redirects (max $MaxRedirects). Last ASK: $ask"
+          )
+        )
       case Value.RError(msg) if msg.contains("CLUSTERDOWN") =>
         // Both the slot master and mainAddress returned CLUSTERDOWN.
         // Surface a clear error instead of letting it fall through to
