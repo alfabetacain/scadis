@@ -8,6 +8,7 @@ import cats.effect.kernel.Fiber
 import cats.effect.kernel.Ref
 import cats.effect.kernel.Resource
 import cats.effect.std.Supervisor
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import com.comcast.ip4s.Host
 import com.comcast.ip4s.SocketAddress
@@ -27,8 +28,7 @@ trait Cluster[F[_]] {
 
 class ClusterImpl[F[_]: Async: Parallel: Logger: Network](
     supervisor: Supervisor[F],
-    connections: Ref[F, Map[SocketAddress[Host], F[Connection[F]]]],
-    connectionFibers: Ref[F, Map[SocketAddress[Host], Fiber[F, Throwable, Unit]]],
+    connections: Ref[F, Map[SocketAddress[Host], Cluster.ConnectionEntry[F]]],
     slotMap: Ref[F, SlotMap],
     mainConnection: Connection[F],
     mainAddress: SocketAddress[Host],
@@ -72,39 +72,45 @@ class ClusterImpl[F[_]: Async: Parallel: Logger: Network](
     }
   }
 
-  /** Cancel and remove connections to addresses that are no longer masters. */
+  /**
+   * Cancel and remove connections to addresses that are no longer masters.
+   * Single atomic modify on the merged map — no TOCTOU between separate
+   * refs. Waits on fiberDeferred before cancelling: the winner of the
+   * atomic insert always completes it after spawning the fiber.
+   */
   private def evictStaleConnections(currentMasters: Set[SocketAddress[Host]]): F[Unit] = {
     for {
-      stale <- connections.get.map { map =>
-        map.keys.filter(addr => addr != mainAddress && !currentMasters.contains(addr)).toList
+      evicted <- connections.modify { map =>
+        val (stale, fresh) = map.partition { case (addr, _) =>
+          addr != mainAddress && !currentMasters.contains(addr)
+        }
+        (fresh, stale.values.toList)
       }
-      _ <- stale.traverse_ { addr =>
-        for {
-          _ <- connections.update(_ - addr)
-          fiberOpt <- connectionFibers.get.map(_.get(addr))
-          _ <- connectionFibers.update(_ - addr)
-          _ <- fiberOpt.fold(Async[F].unit)(_.cancel)
-        } yield ()
+      _ <- evicted.traverse_ { entry =>
+        entry.fiberDeferred.get.flatMap(_.cancel)
       }
     } yield ()
   }
 
   override def getConnectionFromAddress(address: SocketAddress[Host]): F[Connection[F]] = {
     for {
-      // Use Either in the Deferred so connection failures propagate to
-      // callers instead of hanging forever on deferred.get.
       deferred <- Deferred[F, Either[Throwable, Connection[F]]]
+      fiberDeferred <- Deferred[F, Fiber[F, Throwable, Unit]]
+      entry = Cluster.ConnectionEntry(deferred.get.flatMap(Async[F].fromEither), fiberDeferred)
+      // Atomic insert: only one caller wins and spawns the fiber.
+      // Losers get the existing entry — no connection storm.
       result <- connections.modify { map =>
         map.get(address) match {
-          case None =>
-            val effect = deferred.get.flatMap(Async[F].fromEither)
-            (map + (address -> effect), Left(deferred))
-          case Some(value) =>
-            (map, Right(value))
+          case None        => (map + (address -> entry), Left((deferred, fiberDeferred)))
+          case Some(existing) => (map, Right(existing))
         }
       }
       connection <- result match {
-        case Left(d) =>
+        case Left((d, fd)) =>
+          // We won the insert — spawn the fiber and complete fiberDeferred.
+          // The fiber is registered in the same entry that eviction sees,
+          // so there is no window where an entry exists without its fiber
+          // being discoverable.
           for {
             fiber <- supervisor.supervise(
               Connection.make(
@@ -113,19 +119,24 @@ class ClusterImpl[F[_]: Async: Parallel: Logger: Network](
               ).use { client =>
                 d.complete(Right(client)).void *> Async[F].never[Unit]
               }.handleErrorWith { err =>
-                // Connection creation failed. Complete the deferred with
-                // the error and remove the map entry so future calls retry.
                 for {
                   _ <- d.complete(Left(err)).void
                   _ <- connections.update(_ - address)
-                  _ <- connectionFibers.update(_ - address)
                 } yield ()
-              }
+              }.onCancel(
+                // Safety net: if eviction cancels this fiber during
+                // connection creation, complete the Deferred so the caller
+                // doesn't hang. rawToSlot's attempt catches this and falls
+                // back to mainAddress. Deferred.complete is idempotent.
+                d.complete(Left(new Connection.ConnectionClosedException())).void
+              )
             )
-            _ <- connectionFibers.update(_ + (address -> fiber))
+            _ <- fd.complete(fiber)
             client <- d.get.flatMap(Async[F].fromEither)
           } yield client
-        case Right(value) => value
+        case Right(existing) =>
+          // We lost the race — use the existing entry.
+          existing.connEffect
       }
     } yield connection
   }
@@ -194,6 +205,19 @@ object Cluster {
   final case class Slot(start: Int, end: Int, master: Node, replicas: List[Node])
 
   /**
+   * A cached connection entry: the effect that yields the connection,
+   * plus a Deferred that will be completed with the fiber that owns its
+   * lifecycle. The fiber is spawned only by the caller that wins the
+   * atomic insert (preventing connection storms), and eviction waits on
+   * the Deferred before cancelling — so there is no TOCTOU between
+   * separate refs.
+   */
+  final case class ConnectionEntry[F[_]](
+      connEffect: F[Connection[F]],
+      fiberDeferred: Deferred[F, Fiber[F, Throwable, Unit]]
+  )
+
+  /**
    * Slot mapping with O(1) lookup. The `lookup` array is indexed by slot
    * number (0-16383) and contains the master node for each slot.
    */
@@ -259,12 +283,11 @@ object Cluster {
   def make[F[_]: Async: Parallel: Logger: Network](mainAddress: SocketAddress[Host], autoReconnect: Boolean) = {
     for {
       supervisor       <- Supervisor[F]
-      connections      <- Resource.eval(Ref.of[F, Map[SocketAddress[Host], F[Connection[F]]]](Map.empty))
-      connectionFibers <- Resource.eval(Ref.of[F, Map[SocketAddress[Host], Fiber[F, Throwable, Unit]]](Map.empty))
+      connections      <- Resource.eval(Ref.of[F, Map[SocketAddress[Host], Cluster.ConnectionEntry[F]]](Map.empty))
       slotMap          <- Resource.eval(Ref.of[F, SlotMap](SlotMap.empty))
       mainConnection   <- Connection.make[F](Network[F].connect(mainAddress), autoReconnect)
       cluster = new ClusterImpl[F](
-        supervisor, connections, connectionFibers, slotMap,
+        supervisor, connections, slotMap,
         mainConnection, mainAddress, autoReconnect
       )
       _ <- Resource.eval(cluster.refresh(false))

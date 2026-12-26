@@ -118,8 +118,7 @@ object ScriptedMainConnection {
 /** The real [[ClusterImpl]] under test plus the internal state the test needs to observe. */
 final case class ClusterHarness(
     cluster: ClusterImpl[IO],
-    connections: Ref[IO, Map[SocketAddress[Host], IO[Connection[IO]]]],
-    connectionFibers: Ref[IO, Map[SocketAddress[Host], Fiber[IO, Throwable, Unit]]],
+    connections: Ref[IO, Map[SocketAddress[Host], Cluster.ConnectionEntry[IO]]],
     slotMap: Ref[IO, SlotMap],
     network: FakeClusterNetwork,
     mainConn: ScriptedMainConnection
@@ -218,30 +217,30 @@ class ClusterBreakSuite extends CatsEffectSuite {
       network <- Resource.eval(FakeClusterNetwork.make())
       mainConn <- Resource.eval(ScriptedMainConnection.make())
       sup <- Supervisor[IO]
-      conns <- Resource.eval(Ref.of[IO, Map[SocketAddress[Host], IO[Connection[IO]]]](Map.empty))
-      fibs <- Resource.eval(Ref.of[IO, Map[SocketAddress[Host], Fiber[IO, Throwable, Unit]]](Map.empty))
+      conns <- Resource.eval(Ref.of[IO, Map[SocketAddress[Host], Cluster.ConnectionEntry[IO]]](Map.empty))
       sm <- Resource.eval(Ref.of[IO, SlotMap](SlotMap.empty))
-      cluster = new ClusterImpl[IO](sup, conns, fibs, sm, mainConn, mainAddress, autoReconnect)(
+      cluster = new ClusterImpl[IO](sup, conns, sm, mainConn, mainAddress, autoReconnect)(
         using summon[Async[IO]], summon[Parallel[IO]], summon[Logger[IO]], network.network
       )
-    } yield ClusterHarness(cluster, conns, fibs, sm, network, mainConn)
+    } yield ClusterHarness(cluster, conns, sm, network, mainConn)
 
   private def makeClient(h: ClusterHarness, mainAddress: SocketAddress[Host]): ClusterClientImpl[IO, String, String] =
     new ClusterClientImpl[IO, String, String](mainAddress, Codec.utf8Codec, Codec.utf8Codec, h.cluster)
 
   /**
-   * Waits until the connection fiber for `a` is visible in connectionFibers.
-   * Eviction can only cancel a fiber that is registered, so tests that trigger
-   * eviction must pass through here first. Witness loop, not a sleep: the
-   * registration always happens; the loop just observes it.
+   * Waits until the connection entry for `a` is visible and its fiber
+   * has been spawned. Eviction can only cancel a fiber that is registered,
+   * so tests that trigger eviction must pass through here first.
+   * Witness loop, not a sleep: the registration always happens; the loop
+   * just observes it.
    */
   private def awaitRegistered(h: ClusterHarness, a: SocketAddress[Host]): IO[Fiber[IO, Throwable, Unit]] = {
     def loop: IO[Fiber[IO, Throwable, Unit]] =
-      h.connectionFibers.get.map(_.get(a)).flatMap {
-        case Some(f) => IO.pure(f)
-        case None    => IO.cede *> loop
+      h.connections.get.map(_.get(a)).flatMap {
+        case Some(entry) => entry.fiberDeferred.get
+        case None        => IO.cede *> loop
       }
-    loop.timeoutTo(5.seconds, deadlock(s"fiber for $a never registered in connectionFibers"))
+    loop.timeoutTo(5.seconds, deadlock(s"fiber for $a never registered in connections"))
   }
 
   /** Refreshes with a slot map that makes `mainAddress` the only master (evicts everything else). */
@@ -333,10 +332,8 @@ class ClusterBreakSuite extends CatsEffectSuite {
           case Outcome.Canceled() => ()
           case other              => fail(s"expected the evicted connection fiber to be Canceled, got $other")
         })
-        fibs <- h.connectionFibers.get
         conns <- h.connections.get
-        _ <- IO(assert(!fibs.contains(x), "evicted address still present in connectionFibers (fiber leak)"))
-        _ <- IO(assert(!conns.contains(x), "evicted address still present in connections"))
+        _ <- IO(assert(!conns.contains(x), "evicted address still present in connections (entry leak)"))
       } yield ()
     }
   }
@@ -774,11 +771,10 @@ class ClusterBreakSuite extends CatsEffectSuite {
   ): Resource[IO, (ClusterImpl[IO], ClusterClientImpl[IO, String, String])] =
     for {
       sup <- Supervisor[IO]
-      conns <- Resource.eval(Ref.of[IO, Map[SocketAddress[Host], IO[Connection[IO]]]](Map.empty))
-      fibs <- Resource.eval(Ref.of[IO, Map[SocketAddress[Host], Fiber[IO, Throwable, Unit]]](Map.empty))
+      conns <- Resource.eval(Ref.of[IO, Map[SocketAddress[Host], Cluster.ConnectionEntry[IO]]](Map.empty))
       sm <- Resource.eval(Ref.of[IO, SlotMap](SlotMap.empty))
       mainConn <- Connection.make[IO](Network[IO].connect(main), autoReconnect = true)
-      cluster = new ClusterImpl[IO](sup, conns, fibs, sm, mainConn, main, autoReconnect = true)(
+      cluster = new ClusterImpl[IO](sup, conns, sm, mainConn, main, autoReconnect = true)(
         using summon[Async[IO]], summon[Parallel[IO]], summon[Logger[IO]], summon[Network[IO]]
       )
       client = new ClusterClientImpl[IO, String, String](main, Codec.utf8Codec, Codec.utf8Codec, cluster)
