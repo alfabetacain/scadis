@@ -94,6 +94,9 @@ trait RedisClient[F[_], I, O] {
   def getSet(key: I, value: I): F[Option[O]]
   def incr(key: I): F[Long]
   def incrBy(key: I, increment: Long): F[Long]
+
+  /** INCRBYFLOAT — increments by a double, returns the new value as a double. */
+  def incrByFloat(key: I, increment: Double): F[Double]
   def pSetEx(key: I, milliseconds: Long, value: I): F[Boolean]
   def setEx(key: I, seconds: Long, value: I): F[Boolean]
   def setNx(key: I, value: I): F[Boolean]
@@ -123,6 +126,9 @@ trait RedisClient[F[_], I, O] {
   def hGetAll(key: I): F[List[O]]
 
   def hIncrBy(key: I, field: I, increment: Long): F[Long]
+
+  /** HINCRBYFLOAT — increments a hash field by a double, returns the new value. */
+  def hIncrByFloat(key: I, field: I, increment: Double): F[Double]
   def hKeys(key: I): F[List[O]]
   def hLen(key: I): F[Long]
   def hSet(key: I, field: I, value: I): F[Long]
@@ -198,6 +204,9 @@ trait RedisClient[F[_], I, O] {
 
   // --- Sorted set commands ---
 
+  /** ZADD — adds a member with a score. Returns true if the member was new. */
+  def zAdd(key: I, score: Double, member: I): F[Boolean]
+
   def zCard(key: I): F[Long]
 
   /** Basic ZRANGE by rank; the BYSCORE/BYLEX/REV/LIMIT/WITHSCORES variants are not modeled. */
@@ -226,6 +235,12 @@ trait RedisClient[F[_], I, O] {
 
   /** ZREVRANK with WITHSCORE — returns (rank, score) pair. None when the member is absent. */
   def zRevRankWithScore(key: I, member: I): F[Option[(Long, Double)]]
+
+  /** ZSCORE — returns the score of a member. None when the member is absent. */
+  def zScore(key: I, member: I): F[Option[Double]]
+
+  /** ZINCRBY — increments a member's score, returns the new score. */
+  def zIncrBy(key: I, increment: Double, member: I): F[Double]
 
   // --- Bitmap commands ---
 
@@ -378,6 +393,13 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
 
   private def encode(input: I): Value.RBulkString = encoder.encode(input)
 
+  /** Encodes a Double as its string representation (Redis accepts this for scores/increments). */
+  private def encodeDouble(d: Double): Value.RBulkString = toBS(d.toString)
+
+  /** Decodes a bulk string reply as a Double. */
+  private def decodeDouble(result: Value.RBulkString): Option[Double] =
+    scala.util.Try(new String(result.value, "US-ASCII").toDouble).toOption
+
   /**
    * Decodes every bulk string of an array reply. Elements that fail to decode
    * are dropped — the same trade-off `get` makes with `.toOption`.
@@ -395,6 +417,17 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
   private def expectDecoded(action: F[Value]): F[O] = {
     val bulkString: PartialFunction[Value, Value.RBulkString] = { case result: Value.RBulkString => result }
     Sync[F].flatMap(expect(action, bulkString))(decodeOrRaise)
+  }
+
+  /** Expects a single bulk-string reply and decodes it as a Double. */
+  private def expectDouble(action: F[Value]): F[Double] = {
+    val bulkString: PartialFunction[Value, Value.RBulkString] = { case result: Value.RBulkString => result }
+    Sync[F].flatMap(expect(action, bulkString)) { result =>
+      decodeDouble(result) match {
+        case Some(d) => Sync[F].pure(d)
+        case None    => Sync[F].raiseError(new IllegalArgumentException(s"Cannot parse response as double: $result"))
+      }
+    }
   }
 
   /**
@@ -613,6 +646,13 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     )
   }
 
+  override def incrByFloat(key: I, increment: Double): F[Double] = {
+    val encodedKey = encode(key)
+    expectDouble(
+      router.send(NonEmptyList.of(toBS("INCRBYFLOAT"), encodedKey, encodeDouble(increment)), Some(encodedKey))
+    )
+  }
+
   override def pSetEx(key: I, milliseconds: Long, value: I): F[Boolean] = {
     val encodedKey = encode(key)
     expect(
@@ -756,6 +796,16 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
       {
         case number: Value.RLong => number.value
       }
+    )
+  }
+
+  override def hIncrByFloat(key: I, field: I, increment: Double): F[Double] = {
+    val encodedKey = encode(key)
+    expectDouble(
+      router.send(
+        NonEmptyList.of(toBS("HINCRBYFLOAT"), encodedKey, encode(field), encodeDouble(increment)),
+        Some(encodedKey)
+      )
     )
   }
 
@@ -1109,6 +1159,19 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
 
   // --- Sorted set commands ---
 
+  override def zAdd(key: I, score: Double, member: I): F[Boolean] = {
+    val encodedKey = encode(key)
+    expect(
+      router.send(
+        NonEmptyList.of(toBS("ZADD"), encodedKey, encodeDouble(score), encode(member)),
+        Some(encodedKey)
+      ),
+      {
+        case number: Value.RLong => number.value != 0
+      }
+    )
+  }
+
   override def zCard(key: I): F[Long] = {
     val encodedKey = encode(key)
     expect(
@@ -1163,7 +1226,7 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
       {
         case Value.RNull => Option.empty
         case Value.RArray(List(Value.RLong(rank), score: Value.RBulkString)) =>
-          scala.util.Try(new String(score.value, "US-ASCII").toDouble).toOption.map(s => (rank, s))
+          decodeDouble(score).map(s => (rank, s))
       }
     )
   }
@@ -1235,8 +1298,29 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
       {
         case Value.RNull => Option.empty
         case Value.RArray(List(Value.RLong(rank), score: Value.RBulkString)) =>
-          scala.util.Try(new String(score.value, "US-ASCII").toDouble).toOption.map(s => (rank, s))
+          decodeDouble(score).map(s => (rank, s))
       }
+    )
+  }
+
+  override def zScore(key: I, member: I): F[Option[Double]] = {
+    val encodedKey = encode(key)
+    expect(
+      router.send(NonEmptyList.of(toBS("ZSCORE"), encodedKey, encode(member)), Some(encodedKey)),
+      {
+        case Value.RNull               => Option.empty
+        case result: Value.RBulkString => decodeDouble(result)
+      }
+    )
+  }
+
+  override def zIncrBy(key: I, increment: Double, member: I): F[Double] = {
+    val encodedKey = encode(key)
+    expectDouble(
+      router.send(
+        NonEmptyList.of(toBS("ZINCRBY"), encodedKey, encodeDouble(increment), encode(member)),
+        Some(encodedKey)
+      )
     )
   }
 

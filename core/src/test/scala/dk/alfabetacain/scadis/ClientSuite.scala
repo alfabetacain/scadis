@@ -564,4 +564,135 @@ class ClientSuite extends CatsEffectSuite {
       }
     }
   }
+
+  // --- Category 4: Float/double commands ---
+
+  test("ZADD — adds member with score, returns true for new member") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("zadd")
+      for {
+        first  <- client.zAdd(key, 1.5, "member1")
+        second <- client.zAdd(key, 2.5, "member1")
+        card   <- client.zCard(key)
+      } yield {
+        assert(first, "First ZADD should return true (new member)")
+        assert(!second, "Second ZADD should return false (existing member)")
+        assertEquals(card, 1L)
+      }
+    }
+  }
+
+  test("ZSCORE — returns score of member") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("zscore")
+      for {
+        _       <- client.zAdd(key, 3.14, "pi")
+        score   <- client.zScore(key, "pi")
+        missing <- client.zScore(key, "nonexistent")
+      } yield {
+        assertEquals(score, Some(3.14))
+        assertEquals(missing, None)
+      }
+    }
+  }
+
+  test("ZINCRBY — increments score, returns new score") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("zincrby")
+      for {
+        _     <- client.zAdd(key, 1.0, "m")
+        score <- client.zIncrBy(key, 2.5, "m")
+      } yield assertEquals(score, 3.5, 0.001)
+    }
+  }
+
+  test("INCRBYFLOAT — increments by double, returns new value") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("incrbyfloat")
+      for {
+        _     <- client.set(key, "1.5")
+        value <- client.incrByFloat(key, 2.3)
+      } yield assertEquals(value, 3.8, 0.001)
+    }
+  }
+
+  test("HINCRBYFLOAT — increments hash field by double") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("hincrbyfloat")
+      for {
+        _     <- client.hSet(key, "field", "1.5")
+        value <- client.hIncrByFloat(key, "field", 2.3)
+      } yield assertEquals(value, 3.8, 0.001)
+    }
+  }
+
+  test("ZRANGE WITHSCORES — returns (member, score) pairs") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("zrange-ws")
+      for {
+        _       <- client.zAdd(key, 1.0, "a")
+        _       <- client.zAdd(key, 2.0, "b")
+        _       <- client.zAdd(key, 3.0, "c")
+        pairs   <- client.zRangeWithScores(key, 0, -1)
+      } yield {
+        assertEquals(pairs.size, 3)
+        assertEquals(pairs.map(_._1).toSet, Set("a", "b", "c"))
+        assert(pairs.forall { case (_, score) => score >= 1.0 && score <= 3.0 })
+      }
+    }
+  }
+
+  test("ZREVRANGE WITHSCORES — returns (member, score) pairs in reverse order") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("zrevrange-ws")
+      for {
+        _       <- client.zAdd(key, 1.0, "a")
+        _       <- client.zAdd(key, 2.0, "b")
+        _       <- client.zAdd(key, 3.0, "c")
+        pairs   <- client.zRevRangeWithScores(key, 0, -1)
+      } yield {
+        assertEquals(pairs.size, 3)
+        assertEquals(pairs.head._1, "c", "Highest score should be first")
+      }
+    }
+  }
+
+  test("ZRANK WITHSCORE — returns (rank, score) pair") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("zrank-ws")
+      for {
+        _       <- client.zAdd(key, 1.0, "a")
+        _       <- client.zAdd(key, 2.0, "b")
+        _       <- client.zAdd(key, 3.0, "c")
+        result  <- client.zRankWithScore(key, "b")
+        missing <- client.zRankWithScore(key, "nonexistent")
+      } yield {
+        assertEquals(result, Some((1L, 2.0)))
+        assertEquals(missing, None)
+      }
+    }
+  }
+
+  test("ZREVRANK WITHSCORE — returns (rank, score) pair") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("zrevrank-ws")
+      for {
+        _       <- client.zAdd(key, 1.0, "a")
+        _       <- client.zAdd(key, 2.0, "b")
+        _       <- client.zAdd(key, 3.0, "c")
+        result  <- client.zRevRankWithScore(key, "b")
+      } yield {
+        assertEquals(result, Some((1L, 2.0)))
+      }
+    }
+  }
 }
