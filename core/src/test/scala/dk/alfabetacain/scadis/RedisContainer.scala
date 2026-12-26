@@ -18,7 +18,7 @@ object RedisContainer {
   def make(): Resource[IO, RedisContainer] = {
     for {
       container <- Resource.eval(IO(
-        new RedisContainer(DockerImageName.parse("redis:6.2.0"))
+        new RedisContainer(DockerImageName.parse("redis:7.2.0"))
           .withExposedPorts(redisPort)
           .waitingFor(Wait.forLogMessage(".*Ready to accept connections.*", 1))
       ))

@@ -9,19 +9,71 @@ import dk.alfabetacain.scadis.codec.Decoder
 import dk.alfabetacain.scadis.codec.Encoder
 import dk.alfabetacain.scadis.parser.Value
 
+// --- Command option types ---
+
+/** SET condition: NX (only if not exists) or XX (only if exists). Mutually exclusive. */
+sealed trait SetCondition
+object SetCondition {
+  case object NX extends SetCondition
+  case object XX extends SetCondition
+}
+
+/** SET TTL option. Mutually exclusive — pick at most one. */
+sealed trait SetTTL
+object SetTTL {
+  case class EX(seconds: Long) extends SetTTL
+  case class PX(millis: Long) extends SetTTL
+  case class EXAT(unixSeconds: Long) extends SetTTL
+  case class PXAT(unixMillis: Long) extends SetTTL
+  case object KEEPTTL extends SetTTL
+}
+
+/** Options for SET. Each field is an Option — mutually exclusive groups are unrepresentable. */
+case class SetOptions(
+    condition: Option[SetCondition] = None,
+    ttl: Option[SetTTL] = None
+)
+
+/** EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT condition flags. Mutually exclusive. */
+sealed trait ExpireCondition
+object ExpireCondition {
+  case object NX extends ExpireCondition
+  case object XX extends ExpireCondition
+  case object GT extends ExpireCondition
+  case object LT extends ExpireCondition
+}
+
+/** Options for EXPIRE-family commands. */
+case class ExpireOptions(condition: Option[ExpireCondition] = None)
+
+/** GETEX expiry option. Mutually exclusive — pick at most one. */
+sealed trait GetExExpiry
+object GetExExpiry {
+  case class EX(seconds: Long) extends GetExExpiry
+  case class PX(millis: Long) extends GetExExpiry
+  case class EXAT(unixSeconds: Long) extends GetExExpiry
+  case class PXAT(unixMillis: Long) extends GetExExpiry
+  case object PERSIST extends GetExExpiry
+}
+
+/** Options for GETEX. */
+case class GetExOptions(expiry: Option[GetExExpiry] = None)
+
 /**
  * User-facing Redis client. Typed commands over an encoder/decoder pair.
  *
  * The same trait is implemented by both single-node and cluster backends —
  * the routing strategy is an infrastructure concern, invisible to callers.
- *
- * Only simple command forms are modeled: single-key commands with few or no
- * optional flags and straightforward replies. Flag-heavy variants, subcommand
- * families, blocking commands and multi-key commands are deliberately omitted.
  */
 trait RedisClient[F[_], I, O] {
   def get(key: I): F[Option[O]]
-  def set(key: I, value: I): F[Boolean]
+
+  /** SET with optional condition (NX/XX) and TTL (EX/PX/EXAT/PXAT/KEEPTTL). Returns true if set. */
+  def set(key: I, value: I, opts: SetOptions = SetOptions()): F[Boolean]
+
+  /** SET with the GET flag — returns the previous value. Always includes GET on the wire. */
+  def setGet(key: I, value: I, opts: SetOptions = SetOptions()): F[Option[O]]
+
   def ping(): F[String]
   def clientId(): F[Long]
   def killClient(filters: NonEmptyList[KillClientFilter], killMe: Boolean): F[Long]
@@ -32,6 +84,9 @@ trait RedisClient[F[_], I, O] {
   def decr(key: I): F[Long]
   def decrBy(key: I, decrement: Long): F[Long]
   def getDel(key: I): F[Option[O]]
+
+  /** GETEX with optional expiry (EX/PX/EXAT/PXAT/PERSIST). Returns the value. */
+  def getEx(key: I, opts: GetExOptions = GetExOptions()): F[Option[O]]
 
   /** Substring between `start` and `end`. The reply is always a (possibly empty) string, never null. */
   def getRange(key: I, start: Long, end: Long): F[O]
@@ -159,11 +214,11 @@ trait RedisClient[F[_], I, O] {
   def del(key: I): F[Long]
   def exists(key: I): F[Boolean]
 
-  /** Basic EXPIRE without the NX/XX/GT/LT flags. False when the key is missing. */
-  def expire(key: I, seconds: Long): F[Boolean]
+  /** EXPIRE with optional condition (NX/XX/GT/LT). False when the key is missing. */
+  def expire(key: I, seconds: Long, opts: ExpireOptions = ExpireOptions()): F[Boolean]
 
-  /** Basic EXPIREAT without the NX/XX/GT/LT flags. */
-  def expireAt(key: I, timestamp: Long): F[Boolean]
+  /** EXPIREAT with optional condition (NX/XX/GT/LT). */
+  def expireAt(key: I, timestamp: Long, opts: ExpireOptions = ExpireOptions()): F[Boolean]
 
   /** Expiry as a Unix timestamp in seconds; -1 when the key has no expiry, -2 when it is missing. */
   def expireTime(key: I): F[Long]
@@ -176,11 +231,11 @@ trait RedisClient[F[_], I, O] {
 
   def persist(key: I): F[Boolean]
 
-  /** Basic PEXPIRE without the NX/XX/GT/LT flags. */
-  def pExpire(key: I, milliseconds: Long): F[Boolean]
+  /** PEXPIRE with optional condition (NX/XX/GT/LT). */
+  def pExpire(key: I, milliseconds: Long, opts: ExpireOptions = ExpireOptions()): F[Boolean]
 
-  /** Basic PEXPIREAT without the NX/XX/GT/LT flags. */
-  def pExpireAt(key: I, timestamp: Long): F[Boolean]
+  /** PEXPIREAT with optional condition (NX/XX/GT/LT). */
+  def pExpireAt(key: I, timestamp: Long, opts: ExpireOptions = ExpireOptions()): F[Boolean]
 
   /** Expiry as a Unix timestamp in milliseconds; -1 when the key has no expiry, -2 when it is missing. */
   def pExpireTime(key: I): F[Long]
@@ -276,14 +331,46 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     )
   }
 
-  override def set(key: I, value: I): F[Boolean] = {
+  override def set(key: I, value: I, opts: SetOptions = SetOptions()): F[Boolean] = {
     val encodedKey = encode(key)
+    val base = NonEmptyList.of(toBS("SET"), encodedKey, encode(value))
+    val withCondition = opts.condition.fold(base)(c => base :+ toBS(setConditionStr(c)))
+    val args = opts.ttl.fold(withCondition)(t => withCondition ++ setTtlArgs(t))
     expect(
-      router.send(NonEmptyList.of(toBS("SET"), encodedKey, encode(value)), Some(encodedKey)),
+      router.send(args, Some(encodedKey)),
       {
         case simple: Value.RString => simple.value == "OK"
+        case Value.RNull           => false
       }
     )
+  }
+
+  override def setGet(key: I, value: I, opts: SetOptions = SetOptions()): F[Option[O]] = {
+    val encodedKey = encode(key)
+    val base = NonEmptyList.of(toBS("SET"), encodedKey, encode(value))
+    val withCondition = opts.condition.fold(base)(c => base :+ toBS(setConditionStr(c)))
+    val withGet = withCondition :+ toBS("GET")
+    val args = opts.ttl.fold(withGet)(t => withGet ++ setTtlArgs(t))
+    expect(
+      router.send(args, Some(encodedKey)),
+      {
+        case Value.RNull               => Option.empty
+        case result: Value.RBulkString => decoder.decode(result).toOption
+      }
+    )
+  }
+
+  private def setConditionStr(c: SetCondition): String = c match {
+    case SetCondition.NX => "NX"
+    case SetCondition.XX => "XX"
+  }
+
+  private def setTtlArgs(ttl: SetTTL): List[Value.RBulkString] = ttl match {
+    case SetTTL.EX(seconds)      => List(toBS("EX"), toBS(seconds.toString))
+    case SetTTL.PX(millis)       => List(toBS("PX"), toBS(millis.toString))
+    case SetTTL.EXAT(unixSec)    => List(toBS("EXAT"), toBS(unixSec.toString))
+    case SetTTL.PXAT(unixMillis) => List(toBS("PXAT"), toBS(unixMillis.toString))
+    case SetTTL.KEEPTTL          => List(toBS("KEEPTTL"))
   }
 
   override def ping(): F[String] = {
@@ -364,6 +451,27 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
         case result: Value.RBulkString => decoder.decode(result).toOption
       }
     )
+  }
+
+  override def getEx(key: I, opts: GetExOptions = GetExOptions()): F[Option[O]] = {
+    val encodedKey = encode(key)
+    val base = NonEmptyList.of(toBS("GETEX"), encodedKey)
+    val args = opts.expiry.fold(base)(e => base ++ getExExpiryArgs(e))
+    expect(
+      router.send(args, Some(encodedKey)),
+      {
+        case Value.RNull               => Option.empty
+        case result: Value.RBulkString => decoder.decode(result).toOption
+      }
+    )
+  }
+
+  private def getExExpiryArgs(expiry: GetExExpiry): List[Value.RBulkString] = expiry match {
+    case GetExExpiry.EX(seconds)      => List(toBS("EX"), toBS(seconds.toString))
+    case GetExExpiry.PX(millis)       => List(toBS("PX"), toBS(millis.toString))
+    case GetExExpiry.EXAT(unixSec)    => List(toBS("EXAT"), toBS(unixSec.toString))
+    case GetExExpiry.PXAT(unixMillis) => List(toBS("PXAT"), toBS(unixMillis.toString))
+    case GetExExpiry.PERSIST          => List(toBS("PERSIST"))
   }
 
   override def getRange(key: I, start: Long, end: Long): F[O] = {
@@ -1018,20 +1126,24 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     )
   }
 
-  override def expire(key: I, seconds: Long): F[Boolean] = {
+  override def expire(key: I, seconds: Long, opts: ExpireOptions = ExpireOptions()): F[Boolean] = {
     val encodedKey = encode(key)
+    val base = NonEmptyList.of(toBS("EXPIRE"), encodedKey, toBS(seconds.toString))
+    val args = opts.condition.fold(base)(c => base :+ toBS(expireConditionStr(c)))
     expect(
-      router.send(NonEmptyList.of(toBS("EXPIRE"), encodedKey, toBS(seconds.toString)), Some(encodedKey)),
+      router.send(args, Some(encodedKey)),
       {
         case number: Value.RLong => number.value != 0
       }
     )
   }
 
-  override def expireAt(key: I, timestamp: Long): F[Boolean] = {
+  override def expireAt(key: I, timestamp: Long, opts: ExpireOptions = ExpireOptions()): F[Boolean] = {
     val encodedKey = encode(key)
+    val base = NonEmptyList.of(toBS("EXPIREAT"), encodedKey, toBS(timestamp.toString))
+    val args = opts.condition.fold(base)(c => base :+ toBS(expireConditionStr(c)))
     expect(
-      router.send(NonEmptyList.of(toBS("EXPIREAT"), encodedKey, toBS(timestamp.toString)), Some(encodedKey)),
+      router.send(args, Some(encodedKey)),
       {
         case number: Value.RLong => number.value != 0
       }
@@ -1068,24 +1180,35 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     )
   }
 
-  override def pExpire(key: I, milliseconds: Long): F[Boolean] = {
+  override def pExpire(key: I, milliseconds: Long, opts: ExpireOptions = ExpireOptions()): F[Boolean] = {
     val encodedKey = encode(key)
+    val base = NonEmptyList.of(toBS("PEXPIRE"), encodedKey, toBS(milliseconds.toString))
+    val args = opts.condition.fold(base)(c => base :+ toBS(expireConditionStr(c)))
     expect(
-      router.send(NonEmptyList.of(toBS("PEXPIRE"), encodedKey, toBS(milliseconds.toString)), Some(encodedKey)),
+      router.send(args, Some(encodedKey)),
       {
         case number: Value.RLong => number.value != 0
       }
     )
   }
 
-  override def pExpireAt(key: I, timestamp: Long): F[Boolean] = {
+  override def pExpireAt(key: I, timestamp: Long, opts: ExpireOptions = ExpireOptions()): F[Boolean] = {
     val encodedKey = encode(key)
+    val base = NonEmptyList.of(toBS("PEXPIREAT"), encodedKey, toBS(timestamp.toString))
+    val args = opts.condition.fold(base)(c => base :+ toBS(expireConditionStr(c)))
     expect(
-      router.send(NonEmptyList.of(toBS("PEXPIREAT"), encodedKey, toBS(timestamp.toString)), Some(encodedKey)),
+      router.send(args, Some(encodedKey)),
       {
         case number: Value.RLong => number.value != 0
       }
     )
+  }
+
+  private def expireConditionStr(c: ExpireCondition): String = c match {
+    case ExpireCondition.NX => "NX"
+    case ExpireCondition.XX => "XX"
+    case ExpireCondition.GT => "GT"
+    case ExpireCondition.LT => "LT"
   }
 
   override def pExpireTime(key: I): F[Long] = {

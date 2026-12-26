@@ -42,7 +42,7 @@ class ConnectionBenchmark {
   def setup(): Unit = {
     runtime = IORuntime.global
 
-    redis = new BenchRedisContainer(DockerImageName.parse("redis:6.2.0"))
+    redis = new BenchRedisContainer(DockerImageName.parse("redis:7.2.0"))
       .withExposedPorts(6379)
       .waitingFor(Wait.forLogMessage(".*Ready to accept connections.*", 1))
     redis.start()
@@ -96,7 +96,7 @@ class ConnectionLatencyBenchmark {
   def setup(): Unit = {
     runtime = IORuntime.global
 
-    redis = new BenchRedisContainer(DockerImageName.parse("redis:6.2.0"))
+    redis = new BenchRedisContainer(DockerImageName.parse("redis:7.2.0"))
       .withExposedPorts(6379)
       .waitingFor(Wait.forLogMessage(".*Ready to accept connections.*", 1))
     redis.start()

@@ -137,4 +137,227 @@ class ClientSuite extends CatsEffectSuite {
 
     }
   }
+
+  // --- Category 1: Flag-heavy, same response shape ---
+
+  test("SET with NX — succeeds on missing key, fails on existing") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("nx")
+      for {
+        first  <- client.set(key, "v1", SetOptions(condition = Some(SetCondition.NX)))
+        second <- client.set(key, "v2", SetOptions(condition = Some(SetCondition.NX)))
+        value  <- client.get(key)
+      } yield {
+        assert(first, "First SET NX should succeed")
+        assert(!second, "Second SET NX should fail (key exists)")
+        assertEquals(value, Some("v1"))
+      }
+    }
+  }
+
+  test("SET with XX — fails on missing key, succeeds on existing") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("xx")
+      for {
+        first  <- client.set(key, "v1", SetOptions(condition = Some(SetCondition.XX)))
+        _      <- client.set(key, "v0")
+        second <- client.set(key, "v2", SetOptions(condition = Some(SetCondition.XX)))
+        value  <- client.get(key)
+      } yield {
+        assert(!first, "SET XX on missing key should fail")
+        assert(second, "SET XX on existing key should succeed")
+        assertEquals(value, Some("v2"))
+      }
+    }
+  }
+
+  test("SET with EX — sets TTL") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("ex")
+      for {
+        _   <- client.set(key, "v", SetOptions(ttl = Some(SetTTL.EX(100))))
+        ttl <- client.ttl(key)
+      } yield assert(ttl > 0 && ttl <= 100, s"TTL should be (0, 100], got $ttl")
+    }
+  }
+
+  test("SET with PX — sets TTL in milliseconds") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("px")
+      for {
+        _   <- client.set(key, "v", SetOptions(ttl = Some(SetTTL.PX(60000))))
+        ttl <- client.pTtl(key)
+      } yield assert(ttl > 0 && ttl <= 60000, s"PTTL should be (0, 60000], got $ttl")
+    }
+  }
+
+  test("SET with KEEPTTL — preserves existing TTL") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("keepttl")
+      for {
+        _       <- client.set(key, "v1", SetOptions(ttl = Some(SetTTL.EX(100))))
+        ttlBefore <- client.ttl(key)
+        _       <- client.set(key, "v2", SetOptions(ttl = Some(SetTTL.KEEPTTL)))
+        ttlAfter <- client.ttl(key)
+      } yield {
+        assert(ttlBefore > 0, s"TTL before should be positive, got $ttlBefore")
+        assert(ttlAfter > 0, s"TTL after KEEPTTL should be positive, got $ttlAfter")
+      }
+    }
+  }
+
+  test("SET with combined NX + EX") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("nxex")
+      for {
+        result <- client.set(key, "v", SetOptions(
+          condition = Some(SetCondition.NX),
+          ttl = Some(SetTTL.EX(100))
+        ))
+        ttl <- client.ttl(key)
+      } yield {
+        assert(result, "SET NX EX should succeed")
+        assert(ttl > 0 && ttl <= 100, s"TTL should be (0, 100], got $ttl")
+      }
+    }
+  }
+
+  test("SET GET — returns old value") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("setget")
+      for {
+        _       <- client.set(key, "old")
+        oldVal  <- client.setGet(key, "new")
+        newVal  <- client.get(key)
+        missing <- client.setGet(randomStr("missing"), "v")
+      } yield {
+        assertEquals(oldVal, Some("old"))
+        assertEquals(newVal, Some("new"))
+        assertEquals(missing, None)
+      }
+    }
+  }
+
+  test("GETEX with no options — same as GET") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("getex")
+      for {
+        _     <- client.set(key, "v")
+        value <- client.getEx(key)
+      } yield assertEquals(value, Some("v"))
+    }
+  }
+
+  test("GETEX with EX — sets TTL on read") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("getex-ex")
+      for {
+        _     <- client.set(key, "v")
+        value <- client.getEx(key, GetExOptions(expiry = Some(GetExExpiry.EX(100))))
+        ttl   <- client.ttl(key)
+      } yield {
+        assertEquals(value, Some("v"))
+        assert(ttl > 0 && ttl <= 100, s"TTL should be (0, 100], got $ttl")
+      }
+    }
+  }
+
+  test("GETEX with PERSIST — removes TTL") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("getex-persist")
+      for {
+        _       <- client.set(key, "v", SetOptions(ttl = Some(SetTTL.EX(100))))
+        ttlBefore <- client.ttl(key)
+        value   <- client.getEx(key, GetExOptions(expiry = Some(GetExExpiry.PERSIST)))
+        ttlAfter <- client.ttl(key)
+      } yield {
+        assert(ttlBefore > 0, s"TTL before should be positive, got $ttlBefore")
+        assertEquals(value, Some("v"))
+        assertEquals(ttlAfter, -1L, "TTL should be -1 (no expiry) after PERSIST")
+      }
+    }
+  }
+
+  test("EXPIRE with NX — only sets TTL when key has none") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("expire-nx")
+      for {
+        _        <- client.set(key, "v")
+        first    <- client.expire(key, 100, ExpireOptions(condition = Some(ExpireCondition.NX)))
+        ttlAfterFirst <- client.ttl(key)
+        second   <- client.expire(key, 200, ExpireOptions(condition = Some(ExpireCondition.NX)))
+        ttlAfterSecond <- client.ttl(key)
+      } yield {
+        assert(first, "First EXPIRE NX should succeed (no prior TTL)")
+        assert(!second, "Second EXPIRE NX should fail (TTL already set)")
+        assert(ttlAfterFirst > 0, s"TTL should be set, got $ttlAfterFirst")
+        assert(ttlAfterSecond > 0 && ttlAfterSecond <= 100, s"TTL should be unchanged, got $ttlAfterSecond")
+      }
+    }
+  }
+
+  test("EXPIRE with XX — only sets TTL when key already has one") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("expire-xx")
+      for {
+        _      <- client.set(key, "v")
+        first  <- client.expire(key, 100, ExpireOptions(condition = Some(ExpireCondition.XX)))
+        _      <- client.expire(key, 100)
+        second <- client.expire(key, 200, ExpireOptions(condition = Some(ExpireCondition.XX)))
+        ttl    <- client.ttl(key)
+      } yield {
+        assert(!first, "EXPIRE XX on key without TTL should fail")
+        assert(second, "EXPIRE XX on key with TTL should succeed")
+        assert(ttl > 100 && ttl <= 200, s"TTL should be updated to ~200, got $ttl")
+      }
+    }
+  }
+
+  test("EXPIRE with GT — only sets TTL when new value is greater") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("expire-gt")
+      for {
+        _      <- client.set(key, "v")
+        _      <- client.expire(key, 100)
+        lower  <- client.expire(key, 50, ExpireOptions(condition = Some(ExpireCondition.GT)))
+        higher <- client.expire(key, 200, ExpireOptions(condition = Some(ExpireCondition.GT)))
+        ttl    <- client.ttl(key)
+      } yield {
+        assert(!lower, "EXPIRE GT with lower value should fail")
+        assert(higher, "EXPIRE GT with higher value should succeed")
+        assert(ttl > 100 && ttl <= 200, s"TTL should be ~200, got $ttl")
+      }
+    }
+  }
+
+  test("EXPIRE with LT — only sets TTL when new value is less") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("expire-lt")
+      for {
+        _      <- client.set(key, "v")
+        _      <- client.expire(key, 200)
+        higher <- client.expire(key, 300, ExpireOptions(condition = Some(ExpireCondition.LT)))
+        lower  <- client.expire(key, 100, ExpireOptions(condition = Some(ExpireCondition.LT)))
+        ttl    <- client.ttl(key)
+      } yield {
+        assert(!higher, "EXPIRE LT with higher value should fail")
+        assert(lower, "EXPIRE LT with lower value should succeed")
+        assert(ttl > 0 && ttl <= 100, s"TTL should be ~100, got $ttl")
+      }
+    }
+  }
 }
