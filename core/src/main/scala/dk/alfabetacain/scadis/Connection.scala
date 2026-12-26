@@ -211,7 +211,9 @@ object Connection {
   }
 
   private def encodeCmd(cmd: Value.RArray): Array[Byte] = {
-    Value.combined.encode(cmd).toOption.get.toByteArray
+    Value.combined.encode(cmd).toOption.getOrElse(
+      throw new IllegalArgumentException(s"Failed to encode RESP value: $cmd")
+    ).toByteArray
   }
 
   private def reader[F[_]: Async](

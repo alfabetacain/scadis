@@ -248,28 +248,26 @@ object Cluster {
   /**
    * Slot mapping with O(1) lookup. The `lookup` array is indexed by slot
    * number (0-16383) and contains the master node for each slot.
+   * Uses IArray — zero-cost immutable wrapper around Array.
    */
-  final case class SlotMap(slots: List[Slot], lookup: Array[Option[Node]]) {
+  final case class SlotMap(slots: List[Slot], lookup: IArray[Option[Node]]) {
     def masterForSlot(slot: Int): Option[Node] = {
       if (slot >= 0 && slot < lookup.length) lookup(slot) else None
     }
   }
 
   object SlotMap {
-    def empty: SlotMap = SlotMap(List.empty, Array.fill(HashSlotCount)(None))
+    def empty: SlotMap = SlotMap(List.empty, IArray.from(Array.fill(HashSlotCount)(None)))
 
     def fromSlots(slots: List[Slot]): SlotMap = {
       val lookup = Array.fill(HashSlotCount)(Option.empty[Node])
       slots.foreach { slot =>
         val s = math.max(0, slot.start)
         val e = math.min(HashSlotCount - 1, slot.end)
-        var i = s
-        while (i <= e) {
-          lookup(i) = Some(slot.master)
-          i += 1
-        }
+        for (i <- s to e) lookup(i) = Some(slot.master)
       }
-      SlotMap(slots, lookup)
+      // unsafeFromArray is safe: lookup is local and never escapes this function
+      SlotMap(slots, IArray.unsafeFromArray(lookup))
     }
   }
 
