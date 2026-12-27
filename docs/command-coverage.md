@@ -5,8 +5,8 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 ## Summary
 
 - **Total Redis 8.12 commands:** 487
-- **Implemented:** 116 public methods on `RedisClient` trait
-- **Remaining:** ~371 commands (many are subcommand variants of already-implemented commands)
+- **Implemented:** 125 public methods on `RedisClient` trait
+- **Remaining:** ~362 commands (many are subcommand variants of already-implemented commands)
 
 ## Implemented commands by category
 
@@ -30,6 +30,12 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 
 ### HyperLogLog (3 methods)
 `pfAdd`, `pfAddMany`, `pfCount`
+
+### Geospatial (5 methods)
+`geoAdd`, `geoAddMany`, `geoDist` (with `GeoUnit`: M/KM/FT/MI), `geoHash`, `geoPos`
+
+### Sort (2 methods)
+`sort` (with `SortOptions`: BY/LIMIT/GET/ASC/DESC/ALPHA), `sortStore`
 
 ### Connection (4 methods)
 `ping`, `echo`, `select`, `clientId`, `killClient`
@@ -79,10 +85,10 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 
 **Reason:** Stateful connection mode. Commands between MULTI and EXEC are queued, not executed immediately. Requires connection-level state machine.
 
-### Geospatial (10 commands)
-`GEOADD`, `GEODIST`, `GEOHASH`, `GEOPOS`, `GEORADIUS`, `GEORADIUSBYMEMBER`, `GEOSEARCH`, `GEOSEARCHSTORE`
+### Geospatial (remaining)
+`GEORADIUS`, `GEORADIUSBYMEMBER`, `GEOSEARCH`, `GEOSEARCHSTORE`
 
-**Reason:** Requires double encoding for longitude/latitude. Some progress made with `encodeDouble`/`decodeDouble` helpers — could be tackled next.
+**Reason:** `GEOSEARCH` has complex argument structures (FROMMEMBER/FROMLONLAT, BYRADIUS/BYBOX, WITHCOORD/WITHDIST/WITHHASH). `GEORADIUS`/`GEORADIUSBYMEMBER` are deprecated in favor of `GEOSEARCH`.
 
 ### Scripting
 `EVAL`, `EVALSHA`, `SCRIPT LOAD`, `SCRIPT EXISTS`, `SCRIPT FLUSH`
@@ -94,10 +100,10 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 
 **Reason:** Cursor-based iteration. Returns (cursor, elements) tuple. Need to design iteration API (streaming vs manual cursor).
 
-### Sort
-`SORT`, `SORT_RO`
+### Sort (remaining)
+`SORT_RO`
 
-**Reason:** Many optional flags (BY, LIMIT, GET multiple times, ASC/DESC, ALPHA, STORE). Complex but same response shape — could use options case class pattern.
+**Reason:** Read-only variant of SORT (no STORE). Could be added as an alias.
 
 ### Bitmap complex
 `BITFIELD`, `BITFIELD_RO`, `BITOP`

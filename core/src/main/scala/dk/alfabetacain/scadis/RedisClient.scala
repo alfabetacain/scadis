@@ -59,6 +59,40 @@ object GetExExpiry {
 /** Options for GETEX. */
 case class GetExOptions(expiry: Option[GetExExpiry] = None)
 
+/** Unit for geospatial distance queries. */
+sealed trait GeoUnit {
+  private[scadis] def wireName: String
+}
+object GeoUnit {
+  case object Meters     extends GeoUnit { private[scadis] def wireName = "M"  }
+  case object Kilometers extends GeoUnit { private[scadis] def wireName = "KM" }
+  case object Feet       extends GeoUnit { private[scadis] def wireName = "FT" }
+  case object Miles      extends GeoUnit { private[scadis] def wireName = "MI" }
+}
+
+/** Sort order for SORT. */
+sealed trait SortOrder {
+  private[scadis] def wireName: String
+}
+object SortOrder {
+  case object Asc  extends SortOrder { private[scadis] def wireName = "ASC"  }
+  case object Desc extends SortOrder { private[scadis] def wireName = "DESC" }
+}
+
+/**
+ * Options for SORT. The `by` and `get` patterns are encoded with the same
+ * encoder as keys/values. `get` patterns can appear multiple times — each
+ * adds one element per result row. When `store` is set, use `sortStore`
+ * instead of `sort` since the response shape differs.
+ */
+case class SortOptions[I](
+    by: Option[I] = None,
+    limit: Option[(Long, Long)] = None,
+    get: List[I] = Nil,
+    order: SortOrder = SortOrder.Asc,
+    alpha: Boolean = false
+)
+
 /**
  * User-facing Redis client. Typed commands over an encoder/decoder pair.
  *
@@ -290,6 +324,47 @@ trait RedisClient[F[_], I, O] {
   def pfAddMany(key: I, elements: NonEmptyList[I]): F[Boolean]
 
   def pfCount(key: I): F[Long]
+
+  // --- Geospatial commands ---
+
+  /** GEOADD — adds a member at (longitude, latitude). Returns true if the member was new. */
+  def geoAdd(key: I, longitude: Double, latitude: Double, member: I): F[Boolean]
+
+  /** GEOADD with multiple entries. Returns the number of new members added. */
+  def geoAddMany(key: I, entries: NonEmptyList[(Double, Double, I)]): F[Long]
+
+  /**
+   * GEODIST — distance between two members in the given unit.
+   * None when either member is missing.
+   */
+  def geoDist(key: I, member1: I, member2: I, unit: GeoUnit): F[Option[Double]]
+
+  /**
+   * GEOHASH — geohash strings for the given members.
+   * None for members that don't exist.
+   */
+  def geoHash(key: I, members: NonEmptyList[I]): F[List[Option[String]]]
+
+  /**
+   * GEOPOS — (longitude, latitude) pairs for the given members.
+   * None for members that don't exist.
+   */
+  def geoPos(key: I, members: NonEmptyList[I]): F[List[Option[(Double, Double)]]]
+
+  // --- Sort commands ---
+
+  /**
+   * SORT — returns sorted elements. With `get` patterns, returns the
+   * GET results instead of the elements themselves.
+   * For STORE, use `sortStore`.
+   */
+  def sort(key: I, opts: SortOptions[I] = SortOptions()): F[List[O]]
+
+  /**
+   * SORT with STORE — stores the result at `dest`, returns the number
+   * of elements stored.
+   */
+  def sortStore(key: I, dest: I, opts: SortOptions[I] = SortOptions()): F[Long]
 
   // --- Connection commands ---
 
@@ -1528,6 +1603,133 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     val encodedKey = encode(key)
     expect(
       router.send(NonEmptyList.of(toBS("PFCOUNT"), encodedKey), Some(encodedKey)),
+      {
+        case number: Value.RLong => number.value
+      }
+    )
+  }
+
+  // --- Geospatial commands ---
+
+  override def geoAdd(key: I, longitude: Double, latitude: Double, member: I): F[Boolean] = {
+    val encodedKey = encode(key)
+    expect(
+      router.send(
+        NonEmptyList.of(
+          toBS("GEOADD"),
+          encodedKey,
+          encodeDouble(longitude),
+          encodeDouble(latitude),
+          encode(member)
+        ),
+        Some(encodedKey)
+      ),
+      {
+        case number: Value.RLong => number.value != 0
+      }
+    )
+  }
+
+  override def geoAddMany(key: I, entries: NonEmptyList[(Double, Double, I)]): F[Long] = {
+    val encodedKey = encode(key)
+    val encodedEntries = entries.toList.flatMap { case (lon, lat, member) =>
+      List(encodeDouble(lon), encodeDouble(lat), encode(member))
+    }
+    val args = NonEmptyList(toBS("GEOADD"), encodedKey :: encodedEntries)
+    expect(
+      router.send(args, Some(encodedKey)),
+      {
+        case number: Value.RLong => number.value
+      }
+    )
+  }
+
+  override def geoDist(key: I, member1: I, member2: I, unit: GeoUnit): F[Option[Double]] = {
+    val encodedKey = encode(key)
+    expect(
+      router.send(
+        NonEmptyList.of(
+          toBS("GEODIST"),
+          encodedKey,
+          encode(member1),
+          encode(member2),
+          toBS(unit.wireName)
+        ),
+        Some(encodedKey)
+      ),
+      {
+        case Value.RNull               => Option.empty
+        case result: Value.RBulkString => decodeDouble(result)
+      }
+    )
+  }
+
+  override def geoHash(key: I, members: NonEmptyList[I]): F[List[Option[String]]] = {
+    val encodedKey = encode(key)
+    val args = NonEmptyList(toBS("GEOHASH"), encodedKey :: members.map(encode).toList)
+    expect(
+      router.send(args, Some(encodedKey)),
+      {
+        case Value.RArray(items) =>
+          items.map {
+            case Value.RNull               => Option.empty
+            case result: Value.RBulkString =>
+              scala.util.Try(new String(result.value, "US-ASCII")).toOption
+            case _ => Option.empty
+          }
+      }
+    )
+  }
+
+  override def geoPos(key: I, members: NonEmptyList[I]): F[List[Option[(Double, Double)]]] = {
+    val encodedKey = encode(key)
+    val args = NonEmptyList(toBS("GEOPOS"), encodedKey :: members.map(encode).toList)
+    expect(
+      router.send(args, Some(encodedKey)),
+      {
+        case Value.RArray(items) =>
+          items.map {
+            case Value.RNull => Option.empty
+            case Value.RArray(List(lon: Value.RBulkString, lat: Value.RBulkString)) =>
+              (decodeDouble(lon), decodeDouble(lat)) match {
+                case (Some(lo), Some(la)) => Some((lo, la))
+                case _                    => None
+              }
+            case _ => Option.empty
+          }
+      }
+    )
+  }
+
+  // --- Sort commands ---
+
+  private def sortArgs(key: Value.RBulkString, opts: SortOptions[I]): NonEmptyList[Value.RBulkString] = {
+    val base = NonEmptyList.of(toBS("SORT"), key)
+    val withBy = opts.by.fold(base)(b => base :+ toBS("BY") :+ encode(b))
+    val withLimit = opts.limit.fold(withBy) { case (offset, count) =>
+      withBy :+ toBS("LIMIT") :+ toBS(offset.toString) :+ toBS(count.toString)
+    }
+    val withGet = opts.get.foldLeft(withLimit)((acc, g) => acc :+ toBS("GET") :+ encode(g))
+    val withOrder = withGet :+ toBS(opts.order.wireName)
+    if (opts.alpha) withOrder :+ toBS("ALPHA") else withOrder
+  }
+
+  override def sort(key: I, opts: SortOptions[I] = SortOptions()): F[List[O]] = {
+    val encodedKey = encode(key)
+    expect(
+      router.send(sortArgs(encodedKey, opts), Some(encodedKey)),
+      {
+        case Value.RArray(items) => decodeList(items)
+      }
+    )
+  }
+
+  override def sortStore(key: I, dest: I, opts: SortOptions[I] = SortOptions()): F[Long] = {
+    val encodedKey  = encode(key)
+    val encodedDest = encode(dest)
+    val args = sortArgs(encodedKey, opts) :+ toBS("STORE") :+ encodedDest
+    expect(
+      router.send(args, Some(encodedKey)),
       {
         case number: Value.RLong => number.value
       }

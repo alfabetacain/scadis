@@ -829,4 +829,196 @@ class ClientSuite extends CatsEffectSuite {
       }
     }
   }
+
+  // --- Geospatial tests ---
+
+  test("GEOADD single member") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("geo")
+      for {
+        isNew    <- client.geoAdd(key, 13.361389, 38.115556, "Palermo")
+        isNew2   <- client.geoAdd(key, 13.361389, 38.115556, "Palermo")
+        position <- client.geoPos(key, NonEmptyList.of("Palermo"))
+      } yield {
+        assert(isNew, "First GEOADD should return true")
+        assert(!isNew2, "Second GEOADD with same member should return false")
+        assertEquals(position.size, 1)
+        val (lon, lat) = position.head.get
+        assert(Math.abs(lon - 13.361389) < 0.001, s"Longitude too far off: $lon")
+        assert(Math.abs(lat - 38.115556) < 0.001, s"Latitude too far off: $lat")
+      }
+    }
+  }
+
+  test("GEOADD multiple members") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("geo-many")
+      for {
+        added <- client.geoAddMany(key, NonEmptyList.of(
+          (13.361389, 38.115556, "Palermo"),
+          (15.087269, 37.502669, "Catania")
+        ))
+        positions <- client.geoPos(key, NonEmptyList.of("Palermo", "Catania"))
+      } yield {
+        assertEquals(added, 2L)
+        assertEquals(positions.size, 2)
+        assert(positions.forall(_.isDefined), "Both members should have positions")
+      }
+    }
+  }
+
+  test("GEODIST between two members") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("geo-dist")
+      for {
+        _        <- client.geoAddMany(key, NonEmptyList.of(
+          (13.361389, 38.115556, "Palermo"),
+          (15.087269, 37.502669, "Catania")
+        ))
+        distKm   <- client.geoDist(key, "Palermo", "Catania", GeoUnit.Kilometers)
+        distM    <- client.geoDist(key, "Palermo", "Catania", GeoUnit.Meters)
+        distNone <- client.geoDist(key, "Palermo", "NonExistent", GeoUnit.Kilometers)
+      } yield {
+        // Palermo to Catania is roughly 166 km
+        assert(distKm.isDefined, "Distance should be defined")
+        assert(distKm.get > 150 && distKm.get < 200, s"Distance ~166km, got ${distKm.get}")
+        assert(distM.isDefined, "Distance in meters should be defined")
+        assert(Math.abs(distM.get - distKm.get * 1000) < 1, "Meters should be ~1000x kilometers")
+        assertEquals(distNone, None)
+      }
+    }
+  }
+
+  test("GEOHASH returns geohash strings") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("geo-hash")
+      for {
+        _     <- client.geoAdd(key, 13.361389, 38.115556, "Palermo")
+        hashes <- client.geoHash(key, NonEmptyList.of("Palermo", "NonExistent"))
+      } yield {
+        assertEquals(hashes.size, 2)
+        assert(hashes.head.isDefined, "Palermo should have a geohash")
+        assert(hashes.head.get.nonEmpty, "Geohash should not be empty")
+        assertEquals(hashes(1), None, "NonExistent should have no geohash")
+      }
+    }
+  }
+
+  test("GEOPOS returns coordinates") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("geo-pos")
+      for {
+        _    <- client.geoAddMany(key, NonEmptyList.of(
+          (13.361389, 38.115556, "Palermo"),
+          (15.087269, 37.502669, "Catania")
+        ))
+        positions <- client.geoPos(key, NonEmptyList.of("Palermo", "Catania", "NonExistent"))
+      } yield {
+        assertEquals(positions.size, 3)
+        assert(positions(0).isDefined, "Palermo should have a position")
+        assert(positions(1).isDefined, "Catania should have a position")
+        assertEquals(positions(2), None, "NonExistent should have no position")
+      }
+    }
+  }
+
+  // --- SORT tests ---
+
+  test("SORT basic ascending") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("sort")
+      for {
+        _      <- client.lPushMany(key, NonEmptyList.of("3", "1", "2"))
+        sorted <- client.sort(key)
+      } yield assertEquals(sorted, List("1", "2", "3"))
+    }
+  }
+
+  test("SORT descending") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("sort-desc")
+      for {
+        _      <- client.lPushMany(key, NonEmptyList.of("1", "3", "2"))
+        sorted <- client.sort(key, SortOptions(order = SortOrder.Desc))
+      } yield assertEquals(sorted, List("3", "2", "1"))
+    }
+  }
+
+  test("SORT with ALPHA") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("sort-alpha")
+      for {
+        _      <- client.lPushMany(key, NonEmptyList.of("banana", "apple", "cherry"))
+        sorted <- client.sort(key, SortOptions(alpha = true))
+      } yield assertEquals(sorted, List("apple", "banana", "cherry"))
+    }
+  }
+
+  test("SORT with LIMIT") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("sort-limit")
+      for {
+        _      <- client.lPushMany(key, NonEmptyList.of("5", "3", "1", "4", "2"))
+        sorted <- client.sort(key, SortOptions(limit = Some((1, 2))))
+      } yield assertEquals(sorted, List("2", "3"))
+    }
+  }
+
+  test("SORT with STORE") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key  = randomStr("sort-store-src")
+      val dest = randomStr("sort-store-dest")
+      for {
+        _     <- client.lPushMany(key, NonEmptyList.of("3", "1", "2"))
+        count <- client.sortStore(key, dest)
+        stored <- client.lRange(dest, 0, -1)
+      } yield {
+        assertEquals(count, 3L)
+        assertEquals(stored, List("1", "2", "3"))
+      }
+    }
+  }
+
+  test("SORT with BY pattern") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("sort-by")
+      for {
+        _ <- client.lPushMany(key, NonEmptyList.of("a", "b", "c"))
+        _ <- client.set(s"${key}_weight_a", "3")
+        _ <- client.set(s"${key}_weight_b", "1")
+        _ <- client.set(s"${key}_weight_c", "2")
+        sorted <- client.sort(key, SortOptions(
+          by = Some(s"${key}_weight_*"),
+          alpha = true
+        ))
+      } yield assertEquals(sorted, List("b", "c", "a"))
+    }
+  }
+
+  test("SORT with GET pattern") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("sort-get")
+      for {
+        _ <- client.lPushMany(key, NonEmptyList.of("a", "b"))
+        _ <- client.set(s"${key}_name_a", "Alice")
+        _ <- client.set(s"${key}_name_b", "Bob")
+        names <- client.sort(key, SortOptions(
+          alpha = true,
+          get = List(s"${key}_name_*")
+        ))
+      } yield assertEquals(names, List("Alice", "Bob"))
+    }
+  }
 }
