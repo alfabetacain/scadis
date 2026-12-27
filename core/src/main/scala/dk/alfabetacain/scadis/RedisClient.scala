@@ -296,6 +296,15 @@ trait RedisClient[F[_], I, O] {
   def echo(message: I): F[O]
   def select(index: Long): F[Boolean]
 
+  // --- Pub/Sub ---
+
+  /**
+   * PUBLISH — post a message to a channel. Returns the number of subscribers
+   * that received the message. Use a separate [[Subscriber]] resource for
+   * receiving messages.
+   */
+  def publish(channel: I, message: I): F[Long]
+
   // --- Server commands ---
 
   def dbSize(): F[Long]
@@ -1536,6 +1545,15 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
       router.send(NonEmptyList.of(toBS("SELECT"), toBS(index.toString)), None),
       {
         case simple: Value.RString => simple.value == "OK"
+      }
+    )
+  }
+
+  override def publish(channel: I, message: I): F[Long] = {
+    expect(
+      router.send(NonEmptyList.of(toBS("PUBLISH"), encode(channel), encode(message)), None),
+      {
+        case number: Value.RLong => number.value
       }
     )
   }
