@@ -507,7 +507,10 @@ class ClusterBreakSuite extends CatsEffectSuite {
         outcome <- f.join.timeoutTo(5.seconds, deadlock("redirect loop never terminated"))
         _ <- IO(outcome match {
           case Outcome.Errored(e: IllegalStateException) =>
-            assert(e.getMessage.contains("Too many MOVED"), s"unexpected error message: ${e.getMessage}")
+            assert(
+              e.getMessage.startsWith("Too many MOVED redirects (max 5). Last redirect: "),
+              s"unexpected error message: ${e.getMessage}"
+            )
           case other =>
             fail(s"expected IllegalStateException('Too many MOVED redirects...'), got $other")
         })

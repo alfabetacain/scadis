@@ -789,6 +789,36 @@ class ClusterPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite {
     } yield ()
   }
 
+  test("CROSSSLOT error message is clear and actionable") {
+    val redis   = clusterFixture()
+    val address = clusterAddress(redis)
+    for {
+      runId <- IO(UUID.randomUUID().toString())
+      crossKeys <- findKeysWithDistinctSlots(s"$runId-xs", 2)
+      result <- prodClient(address).use { c =>
+        c.raw(NonEmptyList.of(bs("MGET"), bs(crossKeys(0)), bs(crossKeys(1)))).attempt
+      }
+      _ <- IO {
+        result match {
+          case Left(e: IllegalStateException) =>
+            val expectedPrefix = "Multi-key command crossed hash slots. Use hash tags ({...}) to co-locate keys in the same slot."
+            assert(
+              e.getMessage.startsWith(expectedPrefix),
+              s"Expected message to start with '$expectedPrefix', got: ${e.getMessage}"
+            )
+            assert(
+              e.getMessage.contains("CROSSSLOT"),
+              s"Expected message to contain 'CROSSSLOT', got: ${e.getMessage}"
+            )
+          case Left(other) =>
+            fail(s"Expected IllegalStateException, got ${other.getClass.getName}: ${other.getMessage}")
+          case Right(v) =>
+            fail(s"Expected CROSSSLOT error, got success: $v")
+        }
+      }
+    } yield ()
+  }
+
   // === Cluster-level properties ====================================================
 
   test("property: getConnectionFromHash maps any int hash to a working connection (floorMod)") {
