@@ -43,6 +43,10 @@ private[scadis] class ClusterSimpleRouter[F[_]: Async: Network: Logger](
   ): F[Value] =
     sendWithRedirects(args, mainAddress, MaxRedirects)
 
+  /** Reference implementation: scans only mainAddress (no fan-out). */
+  override def scanSends: F[List[NonEmptyList[Value.RBulkString] => F[Value]]] =
+    Async[F].pure(List(args => sendWithRedirects(args, mainAddress, MaxRedirects)))
+
   private def sendWithRedirects(
       arguments: NonEmptyList[Value.RBulkString],
       address: SocketAddress[Host],

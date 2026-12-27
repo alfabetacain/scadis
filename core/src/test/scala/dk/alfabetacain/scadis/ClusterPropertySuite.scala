@@ -565,6 +565,41 @@ class ClusterPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite {
     } yield ()
   }
 
+  test("SCAN fans out to all masters and returns keys from every node") {
+    val redis   = clusterFixture()
+    val address = clusterAddress(redis)
+    for {
+      slots <- fetchSlots(address)
+      runId <- IO(UUID.randomUUID().toString())
+      masters = slots.map(_.master).distinctBy(_.nodeId)
+      _ <- IO(assert(masters.size >= 2, s"expected at least 2 masters, got: $masters"))
+      // Find one key per master
+      keys <- masters.traverse { m =>
+        val ranges = slots.filter(_.master.nodeId == m.nodeId).map(s => (s.start, s.end))
+        def findKey(i: Int): IO[String] = {
+          if (i > 10000)
+            IO.raiseError(new AssertionError(s"no key for master port ${m.port} after 10000 tries"))
+          else {
+            val key  = s"$runId-scan-m${m.port}-$i"
+            val slot = Cluster.keyToSlot(key.getBytes(StandardCharsets.UTF_8))
+            if (ranges.exists { case (start, end) => slot >= start && slot <= end }) IO.pure(key)
+            else findKey(i + 1)
+          }
+        }
+        findKey(0)
+      }
+      _ <- prodClient(address).use { client =>
+        keys.traverse_(k => client.set(k, "value"))
+      }
+      // SCAN with MATCH pattern should find all keys across all masters
+      found <- prodClient(address).use { client =>
+        client.scan(ScanOptions(matchPattern = Some(s"$runId-scan-*"))).compile.toList
+      }
+    } yield {
+      assertEquals(found.toSet, keys.toSet, "SCAN should find keys on all masters via fan-out")
+    }
+  }
+
   test("property: concurrent readers and writers on a shared production client never lose data") {
     val redis   = clusterFixture()
     val address = clusterAddress(redis)

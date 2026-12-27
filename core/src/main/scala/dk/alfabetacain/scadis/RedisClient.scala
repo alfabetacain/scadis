@@ -521,14 +521,24 @@ private[scadis] trait RawCommands[F[_]] {
  */
 private[scadis] trait Router[F[_]] {
   def send(args: NonEmptyList[Value.RBulkString], key: Option[Value.RBulkString]): F[Value]
+
+  /**
+   * Send functions for each node that should be scanned in a full
+   * keyspace SCAN. Single node returns one; cluster returns one per
+   * master so the caller can fan out and concatenate results.
+   */
+  def scanSends: F[List[NonEmptyList[Value.RBulkString] => F[Value]]]
 }
 
 /** Routes everything to a single connection, ignoring the key. */
-private[scadis] class SingleNodeRouter[F[_]](conn: Connection[F]) extends Router[F] {
+private[scadis] class SingleNodeRouter[F[_]: Sync](conn: Connection[F]) extends Router[F] {
   override def send(
       args: NonEmptyList[Value.RBulkString],
       key: Option[Value.RBulkString]
   ): F[Value] = conn.send(args)
+
+  override def scanSends: F[List[NonEmptyList[Value.RBulkString] => F[Value]]] =
+    Sync[F].pure(List(conn.send))
 }
 
 /**
@@ -1794,11 +1804,12 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
 
   /**
    * Unfolds a cursor-based scan into a stream. The cursor starts at 0;
-   * each step sends one SCAN command and emits the returned batch.
+   * each step sends one SCAN command via `send` and emits the returned batch.
    * When Redis returns cursor 0, the current batch is emitted and the
    * stream terminates on the next step.
    */
   private def scanStream[A](
+      send: NonEmptyList[Value.RBulkString] => F[Value],
       command: String,
       key: Option[Value.RBulkString],
       opts: ScanOptions[I],
@@ -1809,7 +1820,7 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
         case None => Sync[F].pure(None)
         case Some(cursor) =>
           expect(
-            router.send(scanArgs(command, key, cursor, opts), key),
+            send(scanArgs(command, key, cursor, opts)),
             { case Value.RArray(List(nextCursor: Value.RBulkString, Value.RArray(items))) =>
               val next = new String(nextCursor.value, "US-ASCII").toLong
               (next, decode(items))
@@ -1822,12 +1833,20 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
       .flatMap(Stream.emits)
   }
 
+  /**
+   * SCAN fans out to all master nodes in cluster mode. Each node runs
+   * an independent cursor loop; the resulting streams are concatenated.
+   */
   override def scan(opts: ScanOptions[I] = ScanOptions()): Stream[F, O] =
-    scanStream("SCAN", None, opts, decodeList)
+    Stream.eval(router.scanSends).flatMap { sends =>
+      Stream.emits(sends).flatMap { send =>
+        scanStream(send, "SCAN", None, opts, decodeList)
+      }
+    }
 
   override def hScan(key: I, opts: ScanOptions[I] = ScanOptions()): Stream[F, (O, O)] = {
     val encodedKey = encode(key)
-    scanStream("HSCAN", Some(encodedKey), opts, { items =>
+    scanStream(args => router.send(args, Some(encodedKey)), "HSCAN", Some(encodedKey), opts, { items =>
       val bulkStrings = items.collect { case result: Value.RBulkString => result }
       bulkStrings.grouped(2).toList.flatMap {
         case List(field, value) =>
@@ -1842,12 +1861,12 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
 
   override def sScan(key: I, opts: ScanOptions[I] = ScanOptions()): Stream[F, O] = {
     val encodedKey = encode(key)
-    scanStream("SSCAN", Some(encodedKey), opts, decodeList)
+    scanStream(args => router.send(args, Some(encodedKey)), "SSCAN", Some(encodedKey), opts, decodeList)
   }
 
   override def zScan(key: I, opts: ScanOptions[I] = ScanOptions()): Stream[F, (O, Double)] = {
     val encodedKey = encode(key)
-    scanStream("ZSCAN", Some(encodedKey), opts, decodeScorePairs)
+    scanStream(args => router.send(args, Some(encodedKey)), "ZSCAN", Some(encodedKey), opts, decodeScorePairs)
   }
 
   // --- Connection commands ---

@@ -33,6 +33,9 @@ private[scadis] class ClusterRouter[F[_]: Async](
     case None    => rawToAddress(args)
   }
 
+  override def scanSends: F[List[NonEmptyList[Value.RBulkString] => F[Value]]] =
+    cluster.getMasterConnections().map(_.map(_.send))
+
   private def rawToAddress(
       arguments: NonEmptyList[Value.RBulkString],
       address: Option[SocketAddress[Host]] = None,
