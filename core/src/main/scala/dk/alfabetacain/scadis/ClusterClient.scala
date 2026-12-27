@@ -92,6 +92,14 @@ private[scadis] class ClusterRouter[F[_]: Async](
                   )
                 case Value.RError(msg) if msg.contains("CLUSTERDOWN") =>
                   rawToAddress(arguments)
+                case Value.RError(msg) if msg.contains("CROSSSLOT") =>
+                  Async[F].raiseError(
+                    new IllegalStateException(
+                      s"Multi-key command crossed hash slots. " +
+                      s"Use hash tags ({...}) to co-locate keys in the same slot. " +
+                      s"Redis error: $msg"
+                    )
+                  )
                 case _ => Async[F].pure(sendResult)
               }
           }
@@ -158,6 +166,14 @@ private[scadis] class ClusterRouter[F[_]: Async](
       case Value.RError(msg) if msg.contains("CLUSTERDOWN") =>
         Async[F].raiseError(
           new IllegalStateException(s"Cluster is down: $msg")
+        )
+      case Value.RError(msg) if msg.contains("CROSSSLOT") =>
+        Async[F].raiseError(
+          new IllegalStateException(
+            s"Multi-key command crossed hash slots. " +
+            s"Use hash tags ({...}) to co-locate keys in the same slot. " +
+            s"Redis error: $msg"
+          )
         )
       case _ =>
         Async[F].pure(sendResult)

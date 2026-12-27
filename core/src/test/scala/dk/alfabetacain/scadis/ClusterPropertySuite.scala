@@ -763,8 +763,10 @@ class ClusterPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite {
             case Right(rendered) =>
               assert(rendered.startsWith("err("), s"error case '$name' unexpectedly succeeded: $rendered")
               assert(rendered.contains(fragment), s"error case '$name' missing '$fragment': $rendered")
-            case Left(err) =>
-              fail(s"error case '$name' raised an exception instead of returning an error value: $err")
+            case Left((_, msg)) =>
+              // Some errors (e.g. CROSSSLOT) are raised as exceptions with a
+              // clear message rather than returned as raw error values.
+              assert(msg.contains(fragment), s"error case '$name' exception missing '$fragment': $msg")
           }
         }
       }
