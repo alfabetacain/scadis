@@ -179,4 +179,68 @@ class PubSubSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test("reconnect: subscriber recovers after proxy cut") {
+    val channel = randomStr("chan")
+    val payload1 = randomStr("before")
+    val payload2 = randomStr("after")
+    val proxyListenPort = 8666
+    
+    val resources = for {
+      network <- Resource.eval(IO(org.testcontainers.containers.Network.newNetwork()))
+      _ <- Resource.onFinalize(IO(network.close()))
+      redis <- RedisContainer.make(Some(network), Some("redis"))
+      toxi <- ToxiproxyResource.make(network)
+      proxy <- toxi.proxy("redis-proxy", proxyListenPort, "redis", 6379)
+    } yield (redis, toxi, proxy)
+    
+    resources.use { case (redis, toxi, proxy) =>
+      val proxyAddress = SocketAddress(
+        host"localhost",
+        Port.fromInt(toxi.proxyPort(proxyListenPort)).get
+      )
+      
+      val subResource = Subscriber.make[IO](Network[IO].connect(proxyAddress))
+      val pubResource = client(redis)
+      
+      (subResource, pubResource).tupled.use { case (sub, pub) =>
+        for {
+          // 1. Subscribe and verify initial connection works.
+          _ <- sub.subscribe(NonEmptyList.of(channel))
+          _ <- IO.sleep(50.millis)
+          count1 <- pub.publish(channel, payload1)
+          msg1 <- sub.messages.take(1).compile.toList.timeout(5.seconds)
+          
+          // 2. Cut the connection via toxiproxy.
+          _ <- toxi.cut(proxy)
+          _ <- IO.sleep(200.millis)
+          
+          // 3. Restore — subscriber should auto-reconnect and resubscribe.
+          _ <- toxi.restore(proxy)
+          _ <- IO.sleep(500.millis)
+          
+          // 4. Publish again — subscriber should receive after reconnect.
+          _ <- pub.publish(channel, payload2)
+          msg2 <- sub.messages.take(1).compile.toList.timeout(10.seconds)
+          
+        } yield {
+          assertEquals(count1, 1L, "First publish should reach 1 subscriber")
+          assertEquals(msg1.size, 1, "Should receive first message")
+          msg1.head match {
+            case PubSubMessage.Message(_, pl) =>
+              assertEquals(new String(pl, "US-ASCII"), payload1)
+            case other => fail(s"Expected Message, got $other")
+          }
+          
+          // After reconnect + resubscribe, the second message should arrive.
+          assertEquals(msg2.size, 1, "Should receive message after reconnect")
+          msg2.head match {
+            case PubSubMessage.Message(_, pl) =>
+              assertEquals(new String(pl, "US-ASCII"), payload2)
+            case other => fail(s"Expected Message, got $other")
+          }
+        }
+      }
+    }
+  }
 }

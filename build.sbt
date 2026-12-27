@@ -39,6 +39,7 @@ lazy val core = (project in file("core"))
       "ch.qos.logback"     % "logback-classic"    % logback    % Test,
       "org.typelevel"     %% "cats-effect"        % catsEffect % Test,
       "org.testcontainers" % "testcontainers"     % "2.0.5"    % Test,
+      "org.testcontainers" % "testcontainers-toxiproxy" % "2.0.5" % Test,
       "org.scalameta"     %% "munit"              % munit      % Test,
       "org.scalameta"     %% "munit-scalacheck"   % "1.3.1"    % Test,
       "org.typelevel"     %% "munit-cats-effect"  % "2.2.1"    % Test,
