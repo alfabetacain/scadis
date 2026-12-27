@@ -1374,4 +1374,287 @@ class ClientSuite extends CatsEffectSuite {
       } yield assertEquals(len, 6L)
     }
   }
+
+  // --- GEOSEARCH tests ---
+
+  test("GEOSEARCH basic radius search") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("geosearch")
+      for {
+        _ <- client.geoAddMany(key, NonEmptyList.of(
+          (13.361389, 38.115556, "Palermo"),
+          (15.087269, 37.502669, "Catania")
+        ))
+        results <- client.geoSearch(
+          key,
+          GeoSearchOrigin.FromMember("Palermo"),
+          GeoSearchShape.ByRadius(200, GeoUnit.Kilometers)
+        )
+      } yield {
+        assertEquals(results.size, 2)
+        assert(results.exists(_.member == "Palermo"))
+        assert(results.exists(_.member == "Catania"))
+      }
+    }
+  }
+
+  test("GEOSEARCH with WITHDIST") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("geosearch-dist")
+      for {
+        _ <- client.geoAddMany(key, NonEmptyList.of(
+          (13.361389, 38.115556, "Palermo"),
+          (15.087269, 37.502669, "Catania")
+        ))
+        results <- client.geoSearch(
+          key,
+          GeoSearchOrigin.FromMember("Palermo"),
+          GeoSearchShape.ByRadius(200, GeoUnit.Kilometers),
+          GeoSearchOptions(withDist = true)
+        )
+      } yield {
+        assertEquals(results.size, 2)
+        val palermo = results.find(_.member == "Palermo").get
+        val catania = results.find(_.member == "Catania").get
+        assert(palermo.dist.exists(_ < 1), "Palermo dist from itself should be ~0")
+        assert(catania.dist.exists(d => d > 150 && d < 200), s"Catania dist should be ~166km, got ${catania.dist}")
+      }
+    }
+  }
+
+  test("GEOSEARCH with WITHCOORD") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("geosearch-coord")
+      for {
+        _ <- client.geoAdd(key, 13.361389, 38.115556, "Palermo")
+        results <- client.geoSearch(
+          key,
+          GeoSearchOrigin.FromLonLat(13.361389, 38.115556),
+          GeoSearchShape.ByRadius(10, GeoUnit.Kilometers),
+          GeoSearchOptions(withCoord = true)
+        )
+      } yield {
+        assertEquals(results.size, 1)
+        val r = results.head
+        assertEquals(r.member, "Palermo")
+        assert(r.coords.isDefined, "Should have coords")
+        val (lon, lat) = r.coords.get
+        assert(Math.abs(lon - 13.361389) < 0.01, s"Lon too far off: $lon")
+        assert(Math.abs(lat - 38.115556) < 0.01, s"Lat too far off: $lat")
+      }
+    }
+  }
+
+  test("GEOSEARCH with COUNT and order") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("geosearch-count")
+      for {
+        _ <- client.geoAddMany(key, NonEmptyList.of(
+          (13.361389, 38.115556, "Palermo"),
+          (15.087269, 37.502669, "Catania"),
+          (12.315515, 41.895466, "Rome")
+        ))
+        results <- client.geoSearch(
+          key,
+          GeoSearchOrigin.FromLonLat(13.361389, 38.115556),
+          GeoSearchShape.ByRadius(500, GeoUnit.Kilometers),
+          GeoSearchOptions(order = Some(SortOrder.Asc), count = Some(2))
+        )
+      } yield {
+        assertEquals(results.size, 2)
+        assertEquals(results.head.member, "Palermo")
+      }
+    }
+  }
+
+  test("GEOSEARCHSTORE stores results") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val src  = randomStr("geosearchstore-src")
+      val dest = randomStr("geosearchstore-dest")
+      for {
+        _ <- client.geoAddMany(src, NonEmptyList.of(
+          (13.361389, 38.115556, "Palermo"),
+          (15.087269, 37.502669, "Catania")
+        ))
+        count <- client.geoSearchStore(
+          dest,
+          src,
+          GeoSearchOrigin.FromMember("Palermo"),
+          GeoSearchShape.ByRadius(200, GeoUnit.Kilometers)
+        )
+        members <- client.zRange(dest, 0, -1)
+      } yield {
+        assertEquals(count, 2L)
+        assertEquals(members.toSet, Set("Palermo", "Catania"))
+      }
+    }
+  }
+
+  // --- ZINTER/ZUNION/ZDIFF tests ---
+
+  test("ZINTER returns intersection") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key1 = randomStr("zinter-1")
+      val key2 = randomStr("zinter-2")
+      for {
+        _ <- client.zAdd(key1, 1.0, "a")
+        _ <- client.zAdd(key1, 2.0, "b")
+        _ <- client.zAdd(key1, 3.0, "c")
+        _ <- client.zAdd(key2, 1.0, "b")
+        _ <- client.zAdd(key2, 2.0, "c")
+        _ <- client.zAdd(key2, 3.0, "d")
+        result <- client.zInter(NonEmptyList.of(key1, key2))
+      } yield assertEquals(result.toSet, Set("b", "c"))
+    }
+  }
+
+  test("ZINTER with WITHSCORES") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key1 = randomStr("zinter-scores-1")
+      val key2 = randomStr("zinter-scores-2")
+      for {
+        _ <- client.zAdd(key1, 1.0, "a")
+        _ <- client.zAdd(key1, 2.0, "b")
+        _ <- client.zAdd(key2, 3.0, "a")
+        _ <- client.zAdd(key2, 4.0, "b")
+        result <- client.zInterWithScores(NonEmptyList.of(key1, key2))
+      } yield {
+        // Default AGGREGATE is SUM: a=1+3=4, b=2+4=6
+        assertEquals(result.toSet, Set(("a", 4.0), ("b", 6.0)))
+      }
+    }
+  }
+
+  test("ZINTER with WEIGHTS and AGGREGATE") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key1 = randomStr("zinter-weights-1")
+      val key2 = randomStr("zinter-weights-2")
+      for {
+        _ <- client.zAdd(key1, 1.0, "a")
+        _ <- client.zAdd(key2, 2.0, "a")
+        result <- client.zInterWithScores(
+          NonEmptyList.of(key1, key2),
+          ZAggregateOptions(
+            weights = Some(List(2.0, 3.0)),
+            aggregate = Some(ZAggregate.Max)
+          )
+        )
+      } yield {
+        // a: max(1*2, 2*3) = max(2, 6) = 6
+        assertEquals(result, List(("a", 6.0)))
+      }
+    }
+  }
+
+  test("ZUNION returns union") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key1 = randomStr("zunion-1")
+      val key2 = randomStr("zunion-2")
+      for {
+        _ <- client.zAdd(key1, 1.0, "a")
+        _ <- client.zAdd(key1, 2.0, "b")
+        _ <- client.zAdd(key2, 3.0, "c")
+        result <- client.zUnion(NonEmptyList.of(key1, key2))
+      } yield assertEquals(result.toSet, Set("a", "b", "c"))
+    }
+  }
+
+  test("ZUNION with WITHSCORES sums scores") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key1 = randomStr("zunion-scores-1")
+      val key2 = randomStr("zunion-scores-2")
+      for {
+        _ <- client.zAdd(key1, 1.0, "a")
+        _ <- client.zAdd(key2, 2.0, "a")
+        _ <- client.zAdd(key2, 3.0, "b")
+        result <- client.zUnionWithScores(NonEmptyList.of(key1, key2))
+      } yield {
+        assertEquals(result.toSet, Set(("a", 3.0), ("b", 3.0)))
+      }
+    }
+  }
+
+  test("ZDIFF returns difference") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key1 = randomStr("zdiff-1")
+      val key2 = randomStr("zdiff-2")
+      for {
+        _ <- client.zAdd(key1, 1.0, "a")
+        _ <- client.zAdd(key1, 2.0, "b")
+        _ <- client.zAdd(key1, 3.0, "c")
+        _ <- client.zAdd(key2, 1.0, "b")
+        result <- client.zDiff(NonEmptyList.of(key1, key2))
+      } yield assertEquals(result.toSet, Set("a", "c"))
+    }
+  }
+
+  test("ZDIFF with WITHSCORES") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key1 = randomStr("zdiff-scores-1")
+      val key2 = randomStr("zdiff-scores-2")
+      for {
+        _ <- client.zAdd(key1, 1.0, "a")
+        _ <- client.zAdd(key1, 2.0, "b")
+        _ <- client.zAdd(key2, 5.0, "b")
+        result <- client.zDiffWithScores(NonEmptyList.of(key1, key2))
+      } yield assertEquals(result, List(("a", 1.0)))
+    }
+  }
+
+  test("ZRANGESTORE copies range to destination") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val src  = randomStr("zrangestore-src")
+      val dest = randomStr("zrangestore-dest")
+      for {
+        _ <- client.zAdd(src, 1.0, "a")
+        _ <- client.zAdd(src, 2.0, "b")
+        _ <- client.zAdd(src, 3.0, "c")
+        count <- client.zRangeStore(dest, src, 0, 1)
+        members <- client.zRange(dest, 0, -1)
+      } yield {
+        assertEquals(count, 2L)
+        assertEquals(members, List("a", "b"))
+      }
+    }
+  }
+
+  // --- CONFIG tests ---
+
+  test("CONFIG GET returns parameter values") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      for {
+        pairs <- client.configGet(NonEmptyList.of("maxmemory", "timeout"))
+      } yield {
+        assert(pairs.exists(_._1 == "maxmemory"), "Should contain maxmemory")
+        assert(pairs.exists(_._1 == "timeout"), "Should contain timeout")
+      }
+    }
+  }
+
+  test("CONFIG SET and GET roundtrip") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      for {
+        _     <- client.configSet(NonEmptyList.of(("maxmemory", "100mb")))
+        pairs <- client.configGet(NonEmptyList.of("maxmemory"))
+      } yield {
+        assert(pairs.exists(p => p._1 == "maxmemory" && p._2 == "104857600"),
+          s"maxmemory should be 104857600, got: $pairs")
+      }
+    }
+  }
 }

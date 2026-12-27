@@ -112,6 +112,58 @@ case class CopyOptions(
     replace: Boolean = false
 )
 
+// --- Geospatial search types ---
+
+/** Origin for GEOSEARCH: either a member name or explicit coordinates. */
+sealed trait GeoSearchOrigin[I]
+object GeoSearchOrigin {
+  case class FromMember[I](member: I) extends GeoSearchOrigin[I]
+  case class FromLonLat[I](lon: Double, lat: Double) extends GeoSearchOrigin[I]
+}
+
+/** Search shape for GEOSEARCH: radius or bounding box. */
+sealed trait GeoSearchShape
+object GeoSearchShape {
+  case class ByRadius(radius: Double, unit: GeoUnit) extends GeoSearchShape
+  case class ByBox(width: Double, height: Double, unit: GeoUnit) extends GeoSearchShape
+}
+
+/** Options for GEOSEARCH. */
+case class GeoSearchOptions(
+    order: Option[SortOrder] = None,
+    count: Option[Long] = None,
+    countAny: Boolean = false,
+    withCoord: Boolean = false,
+    withDist: Boolean = false,
+    withHash: Boolean = false
+)
+
+/** A single GEOSEARCH result with optional coordinate/distance/hash data. */
+case class GeoSearchResult[O](
+    member: O,
+    coords: Option[(Double, Double)] = None,
+    dist: Option[Double] = None,
+    hash: Option[Long] = None
+)
+
+// --- Sorted set aggregate types ---
+
+/** AGGREGATE option for ZINTER/ZUNION. */
+sealed trait ZAggregate {
+  private[scadis] def wireName: String
+}
+object ZAggregate {
+  case object Sum extends ZAggregate { private[scadis] def wireName = "SUM" }
+  case object Min extends ZAggregate { private[scadis] def wireName = "MIN" }
+  case object Max extends ZAggregate { private[scadis] def wireName = "MAX" }
+}
+
+/** Options for ZINTER/ZUNION. */
+case class ZAggregateOptions(
+    weights: Option[List[Double]] = None,
+    aggregate: Option[ZAggregate] = None
+)
+
 /**
  * User-facing Redis client. Typed commands over an encoder/decoder pair.
  *
@@ -466,6 +518,78 @@ trait RedisClient[F[_], I, O] {
 
   /** LCS with LEN — returns the length of the longest common subsequence. */
   def lcsLen(key1: I, key2: I): F[Long]
+
+  // --- Geospatial search ---
+
+  /**
+   * GEOSEARCH — search for members within a radius or bounding box.
+   * Returns results with optional coordinate/distance/hash data
+   * depending on the `withCoord`/`withDist`/`withHash` flags in opts.
+   */
+  def geoSearch(
+      key: I,
+      origin: GeoSearchOrigin[I],
+      shape: GeoSearchShape,
+      opts: GeoSearchOptions = GeoSearchOptions()
+  ): F[List[GeoSearchResult[O]]]
+
+  /**
+   * GEOSEARCHSTORE — search and store results at `dest`.
+   * Returns the number of elements stored.
+   * In cluster mode, both keys must hash to the same slot. Routes by source.
+   */
+  def geoSearchStore(
+      dest: I,
+      source: I,
+      origin: GeoSearchOrigin[I],
+      shape: GeoSearchShape,
+      opts: GeoSearchOptions = GeoSearchOptions(),
+      storeDist: Boolean = false
+  ): F[Long]
+
+  // --- Sorted set aggregate operations ---
+
+  /**
+   * ZINTER — intersection of multiple sorted sets.
+   * In cluster mode, all keys must hash to the same slot. Routes by the first key.
+   */
+  def zInter(keys: NonEmptyList[I], opts: ZAggregateOptions = ZAggregateOptions()): F[List[O]]
+
+  /** ZINTER with WITHSCORES — returns (member, score) pairs. */
+  def zInterWithScores(keys: NonEmptyList[I], opts: ZAggregateOptions = ZAggregateOptions()): F[List[(O, Double)]]
+
+  /**
+   * ZUNION — union of multiple sorted sets.
+   * In cluster mode, all keys must hash to the same slot. Routes by the first key.
+   */
+  def zUnion(keys: NonEmptyList[I], opts: ZAggregateOptions = ZAggregateOptions()): F[List[O]]
+
+  /** ZUNION with WITHSCORES — returns (member, score) pairs. */
+  def zUnionWithScores(keys: NonEmptyList[I], opts: ZAggregateOptions = ZAggregateOptions()): F[List[(O, Double)]]
+
+  /**
+   * ZDIFF — difference of multiple sorted sets.
+   * In cluster mode, all keys must hash to the same slot. Routes by the first key.
+   */
+  def zDiff(keys: NonEmptyList[I]): F[List[O]]
+
+  /** ZDIFF with WITHSCORES — returns (member, score) pairs. */
+  def zDiffWithScores(keys: NonEmptyList[I]): F[List[(O, Double)]]
+
+  /**
+   * ZRANGESTORE — copy a sorted set range to another key.
+   * Returns the number of elements stored.
+   * In cluster mode, both keys must hash to the same slot. Routes by source.
+   */
+  def zRangeStore(dest: I, source: I, min: Long, max: Long): F[Long]
+
+  // --- Config commands ---
+
+  /** CONFIG GET — returns (parameter, value) pairs. */
+  def configGet(parameters: NonEmptyList[String]): F[List[(String, String)]]
+
+  /** CONFIG SET — sets configuration parameters. Returns true on success. */
+  def configSet(pairs: NonEmptyList[(String, String)]): F[Boolean]
 
   // --- Connection commands ---
 
@@ -2119,6 +2243,260 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
       router.send(NonEmptyList.of(toBS("LCS"), encodedKey1, encode(key2), toBS("LEN")), Some(encodedKey1)),
       {
         case number: Value.RLong => number.value
+      }
+    )
+  }
+
+  // --- Geospatial search ---
+
+  private def geoSearchOriginArgs(origin: GeoSearchOrigin[I]): List[Value.RBulkString] = origin match {
+    case GeoSearchOrigin.FromMember(member) => List(toBS("FROMMEMBER"), encode(member))
+    case GeoSearchOrigin.FromLonLat(lon, lat) =>
+      List(toBS("FROMLONLAT"), encodeDouble(lon), encodeDouble(lat))
+  }
+
+  private def geoSearchShapeArgs(shape: GeoSearchShape): List[Value.RBulkString] = shape match {
+    case GeoSearchShape.ByRadius(radius, unit) =>
+      List(toBS("BYRADIUS"), encodeDouble(radius), toBS(unit.wireName))
+    case GeoSearchShape.ByBox(width, height, unit) =>
+      List(toBS("BYBOX"), encodeDouble(width), encodeDouble(height), toBS(unit.wireName))
+  }
+
+  private def geoSearchOptionsArgs(opts: GeoSearchOptions): List[Value.RBulkString] = {
+    val orderArgs = opts.order.toList.map(o => toBS(o.wireName))
+    val countArgs = opts.count.toList.flatMap { c =>
+      val base = List(toBS("COUNT"), toBS(c.toString))
+      if (opts.countAny) base :+ toBS("ANY") else base
+    }
+    val withArgs = List(
+      if (opts.withCoord) Some(toBS("WITHCOORD")) else None,
+      if (opts.withDist) Some(toBS("WITHDIST")) else None,
+      if (opts.withHash) Some(toBS("WITHHASH")) else None
+    ).flatten
+    orderArgs ++ countArgs ++ withArgs
+  }
+
+  /**
+   * Parses a GEOSEARCH response item. Each item is either:
+   * - A bulk string (member name only, no WITH flags)
+   * - An array: [member, (coords)?, (dist)?, (hash)?] depending on flags
+   */
+  private def parseGeoSearchResult(item: Value, opts: GeoSearchOptions): Option[GeoSearchResult[O]] = {
+    item match {
+      case member: Value.RBulkString =>
+        decoder.decode(member).toOption.map(m => GeoSearchResult(m))
+      case Value.RArray(elements) =>
+        elements match {
+          case (member: Value.RBulkString) :: rest =>
+            decoder.decode(member).toOption.flatMap { m =>
+              var coords: Option[(Double, Double)] = None
+              var dist: Option[Double] = None
+              var hash: Option[Long] = None
+              var remaining = rest
+
+              if (opts.withCoord) {
+                remaining match {
+                  case Value.RArray(List(lon: Value.RBulkString, lat: Value.RBulkString)) :: tail =>
+                    coords = (decodeDouble(lon), decodeDouble(lat)) match {
+                      case (Some(lo), Some(la)) => Some((lo, la))
+                      case _ => None
+                    }
+                    remaining = tail
+                  case _ =>
+                }
+              }
+              if (opts.withDist) {
+                remaining match {
+                  case (d: Value.RBulkString) :: tail =>
+                    dist = decodeDouble(d)
+                    remaining = tail
+                  case _ =>
+                }
+              }
+              if (opts.withHash) {
+                remaining match {
+                  case Value.RLong(h) :: tail =>
+                    hash = Some(h)
+                    remaining = tail
+                  case _ =>
+                }
+              }
+              Some(GeoSearchResult(m, coords, dist, hash))
+            }
+          case _ => None
+        }
+      case _ => None
+    }
+  }
+
+  override def geoSearch(
+      key: I,
+      origin: GeoSearchOrigin[I],
+      shape: GeoSearchShape,
+      opts: GeoSearchOptions = GeoSearchOptions()
+  ): F[List[GeoSearchResult[O]]] = {
+    val encodedKey = encode(key)
+    val args = NonEmptyList(
+      toBS("GEOSEARCH"),
+      encodedKey :: (geoSearchOriginArgs(origin) ++ geoSearchShapeArgs(shape) ++ geoSearchOptionsArgs(opts))
+    )
+    expect(
+      router.send(args, Some(encodedKey)),
+      {
+        case Value.RArray(items) => items.mapFilter(parseGeoSearchResult(_, opts))
+      }
+    )
+  }
+
+  override def geoSearchStore(
+      dest: I,
+      source: I,
+      origin: GeoSearchOrigin[I],
+      shape: GeoSearchShape,
+      opts: GeoSearchOptions = GeoSearchOptions(),
+      storeDist: Boolean = false
+  ): F[Long] = {
+    val encodedDest = encode(dest)
+    val encodedSource = encode(source)
+    val storeDistArg = if (storeDist) List(toBS("STOREDIST")) else List.empty
+    val args = NonEmptyList(
+      toBS("GEOSEARCHSTORE"),
+      encodedDest :: encodedSource :: (geoSearchOriginArgs(origin) ++ geoSearchShapeArgs(shape) ++
+        geoSearchOptionsArgs(opts.copy(withCoord = false, withDist = false, withHash = false)) ++ storeDistArg)
+    )
+    expect(
+      router.send(args, Some(encodedSource)),
+      {
+        case number: Value.RLong => number.value
+      }
+    )
+  }
+
+  // --- Sorted set aggregate operations ---
+
+  private def zAggregateArgs(command: String, keys: NonEmptyList[I], opts: ZAggregateOptions, withScores: Boolean): (NonEmptyList[Value.RBulkString], Value.RBulkString) = {
+    val encodedKeys = keys.map(encode)
+    val base = NonEmptyList(
+      toBS(command),
+      toBS(keys.length.toString) :: encodedKeys.toList
+    )
+    val withWeights = opts.weights.fold(base) { ws =>
+      val weightArgs = toBS("WEIGHTS") :: ws.map(w => toBS(w.toString))
+      NonEmptyList(base.head, base.tail ++ weightArgs)
+    }
+    val withAggregate = opts.aggregate.fold(withWeights)(a => withWeights :+ toBS("AGGREGATE") :+ toBS(a.wireName))
+    val args = if (withScores) withAggregate :+ toBS("WITHSCORES") else withAggregate
+    (args, encodedKeys.head)
+  }
+
+  override def zInter(keys: NonEmptyList[I], opts: ZAggregateOptions = ZAggregateOptions()): F[List[O]] = {
+    val (args, firstKey) = zAggregateArgs("ZINTER", keys, opts, withScores = false)
+    expect(
+      router.send(args, Some(firstKey)),
+      {
+        case Value.RArray(items) => decodeList(items)
+      }
+    )
+  }
+
+  override def zInterWithScores(keys: NonEmptyList[I], opts: ZAggregateOptions = ZAggregateOptions()): F[List[(O, Double)]] = {
+    val (args, firstKey) = zAggregateArgs("ZINTER", keys, opts, withScores = true)
+    expect(
+      router.send(args, Some(firstKey)),
+      {
+        case Value.RArray(items) => decodeScorePairs(items)
+      }
+    )
+  }
+
+  override def zUnion(keys: NonEmptyList[I], opts: ZAggregateOptions = ZAggregateOptions()): F[List[O]] = {
+    val (args, firstKey) = zAggregateArgs("ZUNION", keys, opts, withScores = false)
+    expect(
+      router.send(args, Some(firstKey)),
+      {
+        case Value.RArray(items) => decodeList(items)
+      }
+    )
+  }
+
+  override def zUnionWithScores(keys: NonEmptyList[I], opts: ZAggregateOptions = ZAggregateOptions()): F[List[(O, Double)]] = {
+    val (args, firstKey) = zAggregateArgs("ZUNION", keys, opts, withScores = true)
+    expect(
+      router.send(args, Some(firstKey)),
+      {
+        case Value.RArray(items) => decodeScorePairs(items)
+      }
+    )
+  }
+
+  override def zDiff(keys: NonEmptyList[I]): F[List[O]] = {
+    val encodedKeys = keys.map(encode)
+    val args = NonEmptyList(toBS("ZDIFF"), toBS(keys.length.toString) :: encodedKeys.toList)
+    expect(
+      router.send(args, Some(encodedKeys.head)),
+      {
+        case Value.RArray(items) => decodeList(items)
+      }
+    )
+  }
+
+  override def zDiffWithScores(keys: NonEmptyList[I]): F[List[(O, Double)]] = {
+    val encodedKeys = keys.map(encode)
+    val args = NonEmptyList(toBS("ZDIFF"), (toBS(keys.length.toString) :: encodedKeys.toList) :+ toBS("WITHSCORES"))
+    expect(
+      router.send(args, Some(encodedKeys.head)),
+      {
+        case Value.RArray(items) => decodeScorePairs(items)
+      }
+    )
+  }
+
+  override def zRangeStore(dest: I, source: I, min: Long, max: Long): F[Long] = {
+    val encodedDest = encode(dest)
+    val encodedSource = encode(source)
+    expect(
+      router.send(
+        NonEmptyList.of(
+          toBS("ZRANGESTORE"),
+          encodedDest,
+          encodedSource,
+          toBS(min.toString),
+          toBS(max.toString)
+        ),
+        Some(encodedSource)
+      ),
+      {
+        case number: Value.RLong => number.value
+      }
+    )
+  }
+
+  // --- Config commands ---
+
+  override def configGet(parameters: NonEmptyList[String]): F[List[(String, String)]] = {
+    val args = NonEmptyList(toBS("CONFIG"), toBS("GET") :: parameters.map(toBS).toList)
+    expect(
+      router.send(args, None),
+      {
+        case Value.RArray(items) =>
+          val bulkStrings = items.collect { case result: Value.RBulkString =>
+            new String(result.value, "US-ASCII")
+          }
+          bulkStrings.grouped(2).toList.flatMap {
+            case List(param, value) => Some((param, value))
+            case _                  => None
+          }
+      }
+    )
+  }
+
+  override def configSet(pairs: NonEmptyList[(String, String)]): F[Boolean] = {
+    val encodedPairs = pairs.toList.flatMap { case (k, v) => List(toBS(k), toBS(v)) }
+    val args = NonEmptyList(toBS("CONFIG"), toBS("SET") :: encodedPairs)
+    expect(
+      router.send(args, None),
+      {
+        case simple: Value.RString => simple.value == "OK"
       }
     )
   }

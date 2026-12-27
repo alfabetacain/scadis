@@ -5,8 +5,8 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 ## Summary
 
 - **Total Redis 8.12 commands:** 487
-- **Implemented:** 142 public methods on `RedisClient` trait
-- **Remaining:** ~345 commands (many are subcommand variants of already-implemented commands)
+- **Implemented:** 157 public methods on `RedisClient` trait
+- **Remaining:** ~330 commands (many are subcommand variants of already-implemented commands)
 
 ## Implemented commands by category
 
@@ -31,8 +31,8 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 ### HyperLogLog (3 methods)
 `pfAdd`, `pfAddMany`, `pfCount`
 
-### Geospatial (5 methods)
-`geoAdd`, `geoAddMany`, `geoDist` (with `GeoUnit`: M/KM/FT/MI), `geoHash`, `geoPos`
+### Geospatial (7 methods)
+`geoAdd`, `geoAddMany`, `geoDist` (with `GeoUnit`: M/KM/FT/MI), `geoHash`, `geoPos`, `geoSearch` (with `GeoSearchOrigin`/`GeoSearchShape`/`GeoSearchOptions`), `geoSearchStore`
 
 ### Sort (2 methods)
 `sort` (with `SortOptions`: BY/LIMIT/GET/ASC/DESC/ALPHA), `sortStore`
@@ -42,6 +42,12 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 
 ### Miscellaneous (14 methods)
 `sortRo`, `time`, `info`, `zmScore`, `pfMerge`, `mSetNx`, `sInterCard` (with LIMIT), `hRandField`, `hRandFieldCount`, `hRandFieldCountWithValues`, `copy` (with `CopyOptions`: DB/REPLACE), `scriptLoad`, `lcs`, `lcsLen`
+
+### Sorted set aggregates (7 methods)
+`zInter`, `zInterWithScores`, `zUnion`, `zUnionWithScores`, `zDiff`, `zDiffWithScores`, `zRangeStore` — with `ZAggregateOptions` (WEIGHTS/AGGREGATE)
+
+### Config (2 methods)
+`configGet`, `configSet`
 
 ### Connection (4 methods)
 `ping`, `echo`, `select`, `clientId`, `killClient`
@@ -58,7 +64,7 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 | Family | Commands | Reason |
 |--------|----------|--------|
 | CLUSTER | 30+ subcommands (SLOTS, NODES, SETSLOT, MEET, FORGET, etc.) | Nested subcommand structure; some already used internally |
-| CONFIG | GET, SET, REWRITE, RESETSTAT | Subcommand structure |
+| CONFIG | REWRITE, RESETSTAT | GET/SET implemented; remaining are subcommand structure |
 | OBJECT | ENCODING, FREQ, IDLETIME, REFCOUNT | Subcommand structure |
 | SCRIPT | LOAD, EXISTS, FLUSH, KILL | Subcommand structure |
 | FUNCTION | LOAD, DELETE, FLUSH, LIST, STATS | Subcommand structure |
@@ -92,9 +98,9 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 **Reason:** Stateful connection mode. Commands between MULTI and EXEC are queued, not executed immediately. Requires connection-level state machine.
 
 ### Geospatial (remaining)
-`GEORADIUS`, `GEORADIUSBYMEMBER`, `GEOSEARCH`, `GEOSEARCHSTORE`
+`GEORADIUS`, `GEORADIUSBYMEMBER`
 
-**Reason:** `GEOSEARCH` has complex argument structures (FROMMEMBER/FROMLONLAT, BYRADIUS/BYBOX, WITHCOORD/WITHDIST/WITHHASH). `GEORADIUS`/`GEORADIUSBYMEMBER` are deprecated in favor of `GEOSEARCH`.
+**Reason:** Deprecated in favor of `GEOSEARCH` (implemented).
 
 ### Scripting (remaining)
 `EVAL`, `EVALSHA`, `SCRIPT EXISTS`, `SCRIPT FLUSH`, `SCRIPT KILL`
@@ -151,9 +157,6 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 | `SUBSTR` | Deprecated in favor of GETRANGE (implemented as `getRange`) |
 | `HMSET` | Deprecated in favor of HSET (implemented as `hSet`/`hSetMany`) |
 | `RPOPLPUSH` | Deprecated in favor of LMOVE |
-| `ZINTER`/`ZUNION` | Multi-key sorted set operations with WEIGHTS/AGGREGATE flags |
-| `ZDIFF` | Multi-key sorted set operation |
-| `ZRANGESTORE` | Copy sorted set range to another key |
 | `RANDOMKEY` | Return random key — cluster-unsafe |
 | `KEYS` | Return all matching keys — cluster-unsafe (use SCAN instead) |
 
