@@ -68,7 +68,7 @@ private[scadis] class ClusterRouter[F[_]: Async](
           rawToAddress(arguments)
         case Right(someClient) =>
           someClient.send(arguments).attempt.flatMap {
-            case Left(_: Connection.ConnectionClosedException) if redirectsLeft > 0 =>
+            case Left(_: ConnectionClosedException) if redirectsLeft > 0 =>
               // Connection was evicted mid-send. Slot map is already updated,
               // so retrying routes to the new master.
               rawToSlot(arguments, key, redirectsLeft - 1)
@@ -80,13 +80,13 @@ private[scadis] class ClusterRouter[F[_]: Async](
                   val newAddressString = s"${moved.host.getOrElse(mainAddress.host.toString())}:${moved.port}"
                   Async[F].fromOption(
                     SocketAddress.fromString(newAddressString),
-                    new IllegalStateException(s"Could not parse MOVED: $moved")
+                    new RedirectParseException(s"Could not parse MOVED: $moved")
                   ).flatMap(newAddress => rawToAddress(arguments, Some(newAddress)))
                 case ClusterClient.AskMatch(ask) if redirectsLeft > 0 =>
                   handleAsk(ask, arguments, mainAddress.host, redirectsLeft)
                 case ClusterClient.AskMatch(ask) =>
                   Async[F].raiseError(
-                    new IllegalStateException(
+                    new TooManyRedirectsException(
                       s"Too many redirects (max $MaxRedirects). Last ASK: $ask"
                     )
                   )
@@ -94,7 +94,7 @@ private[scadis] class ClusterRouter[F[_]: Async](
                   rawToAddress(arguments)
                 case Value.RError(msg) if msg.contains("CROSSSLOT") =>
                   Async[F].raiseError(
-                    new IllegalStateException(
+                    new CrossSlotException(
                       s"Multi-key command crossed hash slots. " +
                       s"Use hash tags ({...}) to co-locate keys in the same slot. " +
                       s"Redis error: $msg"
@@ -118,12 +118,12 @@ private[scadis] class ClusterRouter[F[_]: Async](
     val newAddressString = s"${ask.host.getOrElse(fallbackHost.toString)}:${ask.port}"
     Async[F].fromOption(
       SocketAddress.fromString(newAddressString),
-      new IllegalStateException(s"Could not parse ASK: $ask")
+      new RedirectParseException(s"Could not parse ASK: $ask")
     ).flatMap { newAddress =>
       def sendWithRetry(attemptsLeft: Int): F[Value] =
         cluster.getConnectionFromAddress(newAddress).flatMap { conn =>
           conn.sendAsking(arguments).attempt.flatMap {
-            case Left(_: Connection.ConnectionClosedException) if attemptsLeft > 0 =>
+            case Left(_: ConnectionClosedException) if attemptsLeft > 0 =>
               sendWithRetry(attemptsLeft - 1)
             case Left(e) => Async[F].raiseError(e)
             case Right(result) =>
@@ -145,13 +145,13 @@ private[scadis] class ClusterRouter[F[_]: Async](
         val newAddressString = s"${moved.host.getOrElse(usedAddress.host.toString())}:${moved.port}"
         Async[F].fromOption(
           SocketAddress.fromString(newAddressString),
-          new IllegalStateException(
+          new RedirectParseException(
             s"Could not parse socket address from moved instruction. Instruction = $moved, attempted parsing '$newAddressString'"
           )
         ).flatMap(newAddress => rawToAddress(arguments, Some(newAddress), redirectsLeft - 1))
       case ClusterClient.MovedMatch(moved) =>
         Async[F].raiseError(
-          new IllegalStateException(
+          new TooManyRedirectsException(
             s"Too many MOVED redirects (max $MaxRedirects). Last redirect: $moved"
           )
         )
@@ -159,17 +159,17 @@ private[scadis] class ClusterRouter[F[_]: Async](
         handleAsk(ask, arguments, usedAddress.host, redirectsLeft)
       case ClusterClient.AskMatch(ask) =>
         Async[F].raiseError(
-          new IllegalStateException(
+          new TooManyRedirectsException(
             s"Too many redirects (max $MaxRedirects). Last ASK: $ask"
           )
         )
       case Value.RError(msg) if msg.contains("CLUSTERDOWN") =>
         Async[F].raiseError(
-          new IllegalStateException(s"Cluster is down: $msg")
+          new ClusterDownException(s"Cluster is down: $msg")
         )
       case Value.RError(msg) if msg.contains("CROSSSLOT") =>
         Async[F].raiseError(
-          new IllegalStateException(
+          new CrossSlotException(
             s"Multi-key command crossed hash slots. " +
             s"Use hash tags ({...}) to co-locate keys in the same slot. " +
             s"Redis error: $msg"

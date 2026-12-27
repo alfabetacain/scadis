@@ -800,18 +800,9 @@ class ClusterPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite {
       }
       _ <- IO {
         result match {
-          case Left(e: IllegalStateException) =>
-            val expectedPrefix = "Multi-key command crossed hash slots. Use hash tags ({...}) to co-locate keys in the same slot."
-            assert(
-              e.getMessage.startsWith(expectedPrefix),
-              s"Expected message to start with '$expectedPrefix', got: ${e.getMessage}"
-            )
-            assert(
-              e.getMessage.contains("CROSSSLOT"),
-              s"Expected message to contain 'CROSSSLOT', got: ${e.getMessage}"
-            )
+          case Left(_: CrossSlotException) => ()
           case Left(other) =>
-            fail(s"Expected IllegalStateException, got ${other.getClass.getName}: ${other.getMessage}")
+            fail(s"Expected CrossSlotException, got ${other.getClass.getName}: ${other.getMessage}")
           case Right(v) =>
             fail(s"Expected CROSSSLOT error, got success: $v")
         }

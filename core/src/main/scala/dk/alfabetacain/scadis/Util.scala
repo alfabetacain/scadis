@@ -13,7 +13,7 @@ private[scadis] object Util {
       if (mapper.isDefinedAt(result)) {
         mapper(result).pure[F]
       } else {
-        MonadThrow[F].raiseError(new IllegalArgumentException(s"Unexpected unparsable response: $result"))
+        MonadThrow[F].raiseError(new UnexpectedResponseException(result))
       }
     }
   }

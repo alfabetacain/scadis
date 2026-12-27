@@ -48,8 +48,6 @@ trait Connection[F[_]] {
  */
 object Connection {
 
-  final class ConnectionClosedException() extends RuntimeException
-
   /** Pre-encoded ASKING command, prepended on the wire for asking items. */
   private val AskingCmd: Value.RArray =
     Value.RArray(List(Value.RBulkString("ASKING".getBytes("US-ASCII"))))
@@ -212,7 +210,7 @@ object Connection {
 
   private def encodeCmd(cmd: Value.RArray): Array[Byte] = {
     Value.combined.encode(cmd).toOption.getOrElse(
-      throw new IllegalArgumentException(s"Failed to encode RESP value: $cmd")
+      throw new EncodingException(s"Failed to encode RESP value: $cmd")
     ).toByteArray
   }
 

@@ -9,7 +9,7 @@ import cats.effect.kernel.Resource
 import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 import com.comcast.ip4s.*
-import dk.alfabetacain.scadis.Connection.ConnectionClosedException
+import dk.alfabetacain.scadis.ConnectionClosedException
 import dk.alfabetacain.scadis.parser.Value
 import fs2.io.net.Network
 import fs2.io.net.Socket

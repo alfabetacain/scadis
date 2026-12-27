@@ -118,7 +118,7 @@ class ClientSuite extends CatsEffectSuite {
         _     <- client.set(key, value)
         found <- client.get(key)
       } yield assertEquals(found, Some(value))).recoverWith {
-        case _: Connection.ConnectionClosedException => IO.unit
+        case _: ConnectionClosedException => IO.unit
       }
       List(action, IO.sleep(100.milli).flatMap(_ => closer).void).parSequence.map(_.head)
     }).parSequence.map(_.combineAll)

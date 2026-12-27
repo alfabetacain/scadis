@@ -112,7 +112,7 @@ class ConnectionSuite extends CatsEffectSuite {
         val action = (for {
           _ <- IO.sleep(50.millis)
           _ <- c.ping()
-        } yield ()).recoverWith { case _: Connection.ConnectionClosedException => IO.unit }
+        } yield ()).recoverWith { case _: ConnectionClosedException => IO.unit }
         List(action, IO.sleep(50.millis) *> closer).parSequence.void
       }
     ).parSequence.map(_ => assert(true))

@@ -48,13 +48,13 @@ class ClusterImpl[F[_]: Async: Parallel: Logger: Network](
       )
       asArray <- Async[F].fromOption(
         Option(res).collect { case arr: Value.RArray => arr },
-        new IllegalStateException(s"CLUSTER SLOTS output is not an array")
+        new ClusterStateException(s"CLUSTER SLOTS output is not an array")
       )
       parsed <- Async[F].fromOption(
         asArray.value.map { elem =>
           Option(elem).collect { case arr: Value.RArray => arr }.flatMap(parseSlot)
         }.sequence,
-        new IllegalStateException(s"Could not parse slots")
+        new ClusterStateException(s"Could not parse slots")
       )
       // Build O(1) slot lookup array and store alongside the slot list
       _ <- slotMap.set(SlotMap.fromSlots(parsed))
@@ -128,7 +128,7 @@ class ClusterImpl[F[_]: Async: Parallel: Logger: Network](
                 // connection creation, complete the Deferred so the caller
                 // doesn't hang. rawToSlot's attempt catches this and falls
                 // back to mainAddress. Deferred.complete is idempotent.
-                d.complete(Left(new Connection.ConnectionClosedException())).void
+                d.complete(Left(new ConnectionClosedException())).void
               )
             )
             _ <- fd.complete(fiber)
@@ -147,9 +147,7 @@ class ClusterImpl[F[_]: Async: Parallel: Logger: Network](
       sm <- slotMap.get
       master <- Async[F].fromOption(
         sm.masterForSlot(slot),
-        new IllegalStateException(
-          s"No slot mapping found for slot $slot (hash $hash)"
-        )
+        new SlotNotFoundException(slot)
       )
       conn <- getConnectionFromAddress(addressForNode(master))
     } yield conn

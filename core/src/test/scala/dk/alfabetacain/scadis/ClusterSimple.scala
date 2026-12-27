@@ -57,11 +57,11 @@ private[scadis] class ClusterSimpleRouter[F[_]: Async: Network: Logger](
           sendWithRedirects(arguments, newAddress, redirectsLeft - 1)
         case MovedMatch(_) =>
           Async[F].raiseError(
-            new IllegalStateException(s"Too many MOVED redirects (max $MaxRedirects)")
+            new TooManyRedirectsException(s"Too many MOVED redirects (max $MaxRedirects)")
           )
         case Value.RError(msg) if msg.contains("CROSSSLOT") =>
           Async[F].raiseError(
-            new IllegalStateException(
+            new CrossSlotException(
               s"Multi-key command crossed hash slots. " +
               s"Use hash tags ({...}) to co-locate keys in the same slot. " +
               s"Redis error: $msg"

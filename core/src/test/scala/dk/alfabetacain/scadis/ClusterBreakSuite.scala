@@ -14,7 +14,7 @@ import com.comcast.ip4s.*
 import dk.alfabetacain.scadis.Cluster.Node
 import dk.alfabetacain.scadis.Cluster.Slot
 import dk.alfabetacain.scadis.Cluster.SlotMap
-import dk.alfabetacain.scadis.Connection.ConnectionClosedException
+import dk.alfabetacain.scadis.ConnectionClosedException
 import dk.alfabetacain.scadis.codec.Codec
 import dk.alfabetacain.scadis.parser.Value
 import fs2.io.net.Network
@@ -506,13 +506,9 @@ class ClusterBreakSuite extends CatsEffectSuite {
         }
         outcome <- f.join.timeoutTo(5.seconds, deadlock("redirect loop never terminated"))
         _ <- IO(outcome match {
-          case Outcome.Errored(e: IllegalStateException) =>
-            assert(
-              e.getMessage.startsWith("Too many MOVED redirects (max 5). Last redirect: "),
-              s"unexpected error message: ${e.getMessage}"
-            )
+          case Outcome.Errored(_: TooManyRedirectsException) => ()
           case other =>
-            fail(s"expected IllegalStateException('Too many MOVED redirects...'), got $other")
+            fail(s"expected TooManyRedirectsException, got $other")
         })
       } yield ()
     }

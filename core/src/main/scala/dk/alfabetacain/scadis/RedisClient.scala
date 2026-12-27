@@ -454,7 +454,7 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
     Sync[F].flatMap(expect(action, bulkString)) { result =>
       decodeDouble(result) match {
         case Some(d) => Sync[F].pure(d)
-        case None    => Sync[F].raiseError(new IllegalArgumentException(s"Cannot parse response as double: $result"))
+        case None    => Sync[F].raiseError(new DecodingException(s"Cannot parse response as double: $result"))
       }
     }
   }

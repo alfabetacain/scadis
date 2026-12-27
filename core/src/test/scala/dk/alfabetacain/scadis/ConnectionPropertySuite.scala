@@ -528,7 +528,7 @@ class ConnectionPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite
               result match {
                 case Left(e) =>
                   assert(
-                    e.isInstanceOf[Connection.ConnectionClosedException],
+                    e.isInstanceOf[ConnectionClosedException],
                     s"[$impl] expected ConnectionClosedException, got: $e"
                   )
                 case Right(v) =>
@@ -603,7 +603,7 @@ class ConnectionPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite
               r match {
                 case Left(e) =>
                   assert(
-                    e.isInstanceOf[Connection.ConnectionClosedException],
+                    e.isInstanceOf[ConnectionClosedException],
                     s"[$impl] sender '$p' got unexpected error after disconnect: $e"
                   )
                 case Right(v) =>
@@ -769,7 +769,7 @@ class ConnectionPropertySuite extends CatsEffectSuite with ScalaCheckEffectSuite
               r match {
                 case Left(e) =>
                   assert(
-                    e.isInstanceOf[Connection.ConnectionClosedException],
+                    e.isInstanceOf[ConnectionClosedException],
                     s"[$impl] sender '$p' got unexpected error after write failure: $e"
                   )
                 case Right(v) =>

@@ -6,7 +6,7 @@ import cats.effect.kernel.Ref
 import cats.effect.kernel.Resource
 import cats.effect.std.Semaphore
 import cats.syntax.all.*
-import dk.alfabetacain.scadis.Connection.ConnectionClosedException
+import dk.alfabetacain.scadis.ConnectionClosedException
 import dk.alfabetacain.scadis.parser.Value
 import fs2.Chunk
 import fs2.Pull
