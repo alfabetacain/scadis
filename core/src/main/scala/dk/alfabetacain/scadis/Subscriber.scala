@@ -6,12 +6,12 @@ import cats.effect.kernel.Deferred
 import cats.effect.kernel.Ref
 import cats.effect.kernel.Resource
 import cats.effect.std.NonEmptyHotswap
-import cats.effect.std.Queue
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import dk.alfabetacain.scadis.parser.Value
 import fs2.Chunk
 import fs2.Stream
+import fs2.concurrent.Channel
 import fs2.interop.scodec.StreamDecoder
 import fs2.io.net.Socket
 import org.typelevel.log4cats.Logger
@@ -40,6 +40,7 @@ object PubSubMessage {
  * Features:
  *   - Bounded message buffer (10 messages) with backpressure
  *   - Automatic reconnection with subscription recovery
+ *   - Channel-based message delivery — stream fails on resource release
  *
  * Usage:
  * {{{
@@ -47,6 +48,8 @@ object PubSubMessage {
  *     sub.subscribe(NonEmptyList.of("news", "alerts")) *>
  *     sub.messages.evalMap(msg => process(msg)).compile.drain
  *   }
+ *   // Resource released: socket closed, reader stopped, channel closed.
+ *   // Any pending/future stream consumption fails (does not hang).
  * }}}
  */
 trait Subscriber[F[_]] {
@@ -65,7 +68,11 @@ trait Subscriber[F[_]] {
   /**
    * Stream of incoming messages. Buffered up to 10 messages — when the
    * buffer is full, the reader blocks (backpressure propagates to the
-   * TCP layer). The stream completes when the connection is closed.
+   * TCP layer).
+   *
+   * The stream fails when the Subscriber resource is released (the
+   * underlying Channel is closed). Consume this stream within the
+   * Resource's `use` block.
    */
   def messages: Stream[F, PubSubMessage]
 }
@@ -80,7 +87,7 @@ object Subscriber {
       autoReconnect: Boolean = true
   ): Resource[F, Subscriber[F]] = {
     for {
-      queue  <- Resource.eval(Queue.bounded[F, PubSubMessage](BufferSize))
+      queue  <- Resource.eval(Channel.bounded[F, PubSubMessage](BufferSize))
       // Tracks pending subscribe/unsubscribe confirmations.
       pending <- Resource.eval(
         Ref.of[F, Map[String, Deferred[F, Either[Throwable, Unit]]]](Map.empty)
@@ -101,6 +108,7 @@ object Subscriber {
         .background
       _ <- Resource.onFinalize(
         closed.set(true) *>
+        queue.close *>
         pending.get.flatMap {
           _.values.toList.traverse_(
             _.complete(Left(new ConnectionClosedException())).void
@@ -127,7 +135,7 @@ object Subscriber {
   private def readerLoop[F[_]: Async: Logger](
       hotswap: NonEmptyHotswap[F, Socket[F]],
       connect: Resource[F, Socket[F]],
-      queue: Queue[F, PubSubMessage],
+      queue: Channel[F, PubSubMessage],
       pending: Ref[F, Map[String, Deferred[F, Either[Throwable, Unit]]]],
       closed: Ref[F, Boolean],
       subscriptions: Ref[F, Subscriptions],
@@ -145,9 +153,9 @@ object Subscriber {
             case Frame.UnsubscribeConfirmation(channel) =>
               confirmPending(pending, channel, Right(()))
             case Frame.Message(channel, payload) =>
-              queue.offer(PubSubMessage.Message(channel, payload))
+              queue.send(PubSubMessage.Message(channel, payload)).void
             case Frame.PMessage(pattern, channel, payload) =>
-              queue.offer(PubSubMessage.PMessage(pattern, channel, payload))
+              queue.send(PubSubMessage.PMessage(pattern, channel, payload)).void
             case Frame.Unknown(_) =>
               Async[F].unit
           }
@@ -307,7 +315,7 @@ object Subscriber {
 
   private class SubscriberImpl[F[_]: Async](
       hotswap: NonEmptyHotswap[F, Socket[F]],
-      queue: Queue[F, PubSubMessage],
+      queue: Channel[F, PubSubMessage],
       pending: Ref[F, Map[String, Deferred[F, Either[Throwable, Unit]]]],
       closed: Ref[F, Boolean],
       subscriptions: Ref[F, Subscriptions]
@@ -326,7 +334,7 @@ object Subscriber {
       sendCommand("PUNSUBSCRIBE", patterns)
 
     override def messages: Stream[F, PubSubMessage] =
-      Stream.fromQueueUnterminated(queue)
+      queue.stream
 
     /**
      * Send a pub/sub command and wait for confirmations.
