@@ -5,8 +5,8 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 ## Summary
 
 - **Total Redis 8.12 commands:** 487
-- **Implemented:** 129 public methods on `RedisClient` trait
-- **Remaining:** ~358 commands (many are subcommand variants of already-implemented commands)
+- **Implemented:** 142 public methods on `RedisClient` trait
+- **Remaining:** ~345 commands (many are subcommand variants of already-implemented commands)
 
 ## Implemented commands by category
 
@@ -38,7 +38,10 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 `sort` (with `SortOptions`: BY/LIMIT/GET/ASC/DESC/ALPHA), `sortStore`
 
 ### Scan (4 methods)
-`scan`, `hScan`, `sScan`, `zScan` — all return `fs2.Stream` with automatic cursor pagination. Options via `ScanOptions` (MATCH/COUNT/TYPE).
+`scan`, `hScan`, `sScan`, `zScan` — all return `fs2.Stream` with automatic cursor pagination. Options via `ScanOptions` (MATCH/COUNT/TYPE). SCAN fans out to all cluster masters.
+
+### Miscellaneous (14 methods)
+`sortRo`, `time`, `info`, `zmScore`, `pfMerge`, `mSetNx`, `sInterCard` (with LIMIT), `hRandField`, `hRandFieldCount`, `hRandFieldCountWithValues`, `copy` (with `CopyOptions`: DB/REPLACE), `scriptLoad`, `lcs`, `lcsLen`
 
 ### Connection (4 methods)
 `ping`, `echo`, `select`, `clientId`, `killClient`
@@ -93,15 +96,10 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 
 **Reason:** `GEOSEARCH` has complex argument structures (FROMMEMBER/FROMLONLAT, BYRADIUS/BYBOX, WITHCOORD/WITHDIST/WITHHASH). `GEORADIUS`/`GEORADIUSBYMEMBER` are deprecated in favor of `GEOSEARCH`.
 
-### Scripting
-`EVAL`, `EVALSHA`, `SCRIPT LOAD`, `SCRIPT EXISTS`, `SCRIPT FLUSH`
+### Scripting (remaining)
+`EVAL`, `EVALSHA`, `SCRIPT EXISTS`, `SCRIPT FLUSH`, `SCRIPT KILL`
 
-**Reason:** Script text as argument, SHA1 digest handling. Moderate complexity.
-
-### Sort (remaining)
-`SORT_RO`
-
-**Reason:** Read-only variant of SORT (no STORE). Could be added as an alias.
+**Reason:** EVAL/EVALSHA return arbitrary types — need design decision on return type. SCRIPT LOAD is implemented.
 
 ### Bitmap complex
 `BITFIELD`, `BITFIELD_RO`, `BITOP`
@@ -109,14 +107,14 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 **Reason:** BITFIELD has sub-command structure (GET/SET/OVERFLOW/INCRBY). BITOP has multiple operation types.
 
 ### HyperLogLog remaining
-`PFMERGE`, `PFDEBUG`, `PFSELFTEST`
+`PFDEBUG`, `PFSELFTEST`
 
-**Reason:** PFMERGE is multi-key (cross-slot). PFDEBUG/PFSELFTEST are debug commands.
+**Reason:** Debug commands.
 
 ### Server admin
-`SHUTDOWN`, `CONFIG SET`, `CONFIG REWRITE`, `MODULE LOAD`, `MODULE UNLOAD`, `MODULE LIST`, `REPLICAOF`, `SLAVEOF`, `FAILOVER`, `SWAPDB`, `BGSAVE`, `BGREWRITEAOF`, `SAVE`, `INFO`, `ROLE`, `TIME`, `DEBUG`
+`SHUTDOWN`, `CONFIG SET`, `CONFIG REWRITE`, `MODULE LOAD`, `MODULE UNLOAD`, `MODULE LIST`, `REPLICAOF`, `SLAVEOF`, `FAILOVER`, `SWAPDB`, `BGSAVE`, `BGREWRITEAOF`, `SAVE`, `ROLE`, `DEBUG`
 
-**Reason:** Dangerous/admin operations. Some (INFO, TIME, ROLE) could be added as simple commands.
+**Reason:** Dangerous/admin operations. INFO and TIME are implemented.
 
 ### Connection lifecycle
 `AUTH`, `HELLO`, `QUIT`, `RESET`
@@ -145,27 +143,19 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 ### Miscellaneous
 | Command | Reason |
 |---------|--------|
-| `LCS` | Multiple optional flags (LEN/IDX/MINMATCHLEN/WITHMATCHLEN); complex nested reply for IDX |
+| `LCS` IDX/WITHMATCHLEN variants | Complex nested reply for IDX |
 | `DELEX` | New in 8.4; conditional delete with value/digest comparison |
 | `DIGEST` | New in 8.4; returns hex digest string |
 | `INCREX` | New in 8.x; many flags (BYFLOAT/BYINT, LBOUND/UBOUND, SATURATE, expiry) |
 | `MSETEX` | Multi-key + expiry flags |
-| `MSETNX` | Multi-key (could be added with same-slot requirement) |
-| `GETEX` variant flags | Already implemented with GetExOptions |
 | `SUBSTR` | Deprecated in favor of GETRANGE (implemented as `getRange`) |
 | `HMSET` | Deprecated in favor of HSET (implemented as `hSet`/`hSetMany`) |
 | `RPOPLPUSH` | Deprecated in favor of LMOVE |
 | `ZINTER`/`ZUNION` | Multi-key sorted set operations with WEIGHTS/AGGREGATE flags |
 | `ZDIFF` | Multi-key sorted set operation |
-| `ZMSCORE` | Multi-member score lookup (variadic same-key — could be added) |
 | `ZRANGESTORE` | Copy sorted set range to another key |
-| `SINTERCARD`/`SUNIONCARD`/`SDIFFCARD` | Set cardinality operations with LIMIT flag |
-| `HRANDFIELD` | Random field from hash with COUNT/WITHVALUES flags |
-| `COPY` | Copy key to another key with DB/REPLACE flags |
 | `RANDOMKEY` | Return random key — cluster-unsafe |
 | `KEYS` | Return all matching keys — cluster-unsafe (use SCAN instead) |
-| `TOUCH` variant | Already implemented |
-| `EXPIRETIME`/`PEXPIRETIME` | Already implemented |
 
 ## Design patterns established
 

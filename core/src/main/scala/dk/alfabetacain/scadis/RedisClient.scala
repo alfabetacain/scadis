@@ -106,6 +106,12 @@ case class ScanOptions[I](
     keyType: Option[String] = None
 )
 
+/** Options for COPY. */
+case class CopyOptions(
+    db: Option[Long] = None,
+    replace: Boolean = false
+)
+
 /**
  * User-facing Redis client. Typed commands over an encoder/decoder pair.
  *
@@ -404,6 +410,62 @@ trait RedisClient[F[_], I, O] {
    * Returns a stream of (member, score) tuples.
    */
   def zScan(key: I, opts: ScanOptions[I] = ScanOptions()): Stream[F, (O, Double)]
+
+  // --- Additional quick-win commands ---
+
+  /** SORT_RO — read-only variant of SORT (no STORE). Same options as `sort`. */
+  def sortRo(key: I, opts: SortOptions[I] = SortOptions()): F[List[O]]
+
+  /** TIME — returns (unix seconds, microseconds). */
+  def time(): F[(Long, Long)]
+
+  /** INFO — returns server info as a decoded string. Optional section filter. */
+  def info(section: Option[String] = None): F[O]
+
+  /** ZMSCORE — returns scores for multiple members. None for missing members. */
+  def zmScore(key: I, members: NonEmptyList[I]): F[List[Option[Double]]]
+
+  /**
+   * PFMERGE — merges multiple HyperLogLogs into dest.
+   * In cluster mode, all keys must hash to the same slot. Routes by dest.
+   */
+  def pfMerge(dest: I, sources: NonEmptyList[I]): F[Boolean]
+
+  /**
+   * MSETNX — sets multiple keys only if none exist. Returns true if all were set.
+   * In cluster mode, all keys must hash to the same slot. Routes by the first key.
+   */
+  def mSetNx(pairs: NonEmptyList[(I, I)]): F[Boolean]
+
+  /**
+   * SINTERCARD — cardinality of the intersection. Optional LIMIT stops early.
+   * In cluster mode, all keys must hash to the same slot. Routes by the first key.
+   */
+  def sInterCard(keys: NonEmptyList[I], limit: Option[Long] = None): F[Long]
+
+  /** HRANDFIELD — returns a single random field. None when the key is empty. */
+  def hRandField(key: I): F[Option[O]]
+
+  /** HRANDFIELD with count — returns up to `count` random fields. */
+  def hRandFieldCount(key: I, count: Long): F[List[O]]
+
+  /** HRANDFIELD with count and WITHVALUES — returns (field, value) pairs. */
+  def hRandFieldCountWithValues(key: I, count: Long): F[List[(O, O)]]
+
+  /**
+   * COPY — copies a key to another. Returns true if copied.
+   * In cluster mode, both keys must hash to the same slot. Routes by source.
+   */
+  def copy(source: I, dest: I, opts: CopyOptions = CopyOptions()): F[Boolean]
+
+  /** SCRIPT LOAD — loads a script, returns its SHA1 digest as a hex string. */
+  def scriptLoad(script: I): F[String]
+
+  /** LCS — returns the longest common subsequence of two string values. */
+  def lcs(key1: I, key2: I): F[O]
+
+  /** LCS with LEN — returns the length of the longest common subsequence. */
+  def lcsLen(key1: I, key2: I): F[Long]
 
   // --- Connection commands ---
 
@@ -1867,6 +1929,198 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
   override def zScan(key: I, opts: ScanOptions[I] = ScanOptions()): Stream[F, (O, Double)] = {
     val encodedKey = encode(key)
     scanStream(args => router.send(args, Some(encodedKey)), "ZSCAN", Some(encodedKey), opts, decodeScorePairs)
+  }
+
+  // --- Additional quick-win commands ---
+
+  override def sortRo(key: I, opts: SortOptions[I] = SortOptions()): F[List[O]] = {
+    val encodedKey = encode(key)
+    val args = {
+      val base = NonEmptyList.of(toBS("SORT_RO"), encodedKey)
+      val withBy = opts.by.fold(base)(b => base :+ toBS("BY") :+ encode(b))
+      val withLimit = opts.limit.fold(withBy) { case (offset, count) =>
+        withBy :+ toBS("LIMIT") :+ toBS(offset.toString) :+ toBS(count.toString)
+      }
+      val withGet = opts.get.foldLeft(withLimit)((acc, g) => acc :+ toBS("GET") :+ encode(g))
+      val withOrder = withGet :+ toBS(opts.order.wireName)
+      if (opts.alpha) withOrder :+ toBS("ALPHA") else withOrder
+    }
+    expect(
+      router.send(args, Some(encodedKey)),
+      {
+        case Value.RArray(items) => decodeList(items)
+      }
+    )
+  }
+
+  override def time(): F[(Long, Long)] = {
+    expect(
+      router.send(NonEmptyList.of(toBS("TIME")), None),
+      {
+        case Value.RArray(List(sec: Value.RBulkString, micro: Value.RBulkString)) =>
+          val s = new String(sec.value, "US-ASCII").toLong
+          val m = new String(micro.value, "US-ASCII").toLong
+          (s, m)
+      }
+    )
+  }
+
+  override def info(section: Option[String] = None): F[O] = {
+    val args = section match {
+      case Some(s) => NonEmptyList.of(toBS("INFO"), toBS(s))
+      case None    => NonEmptyList.of(toBS("INFO"))
+    }
+    expectDecoded(router.send(args, None))
+  }
+
+  override def zmScore(key: I, members: NonEmptyList[I]): F[List[Option[Double]]] = {
+    val encodedKey = encode(key)
+    val args = NonEmptyList(toBS("ZMSCORE"), encodedKey :: members.map(encode).toList)
+    expect(
+      router.send(args, Some(encodedKey)),
+      {
+        case Value.RArray(items) =>
+          items.map {
+            case Value.RNull               => Option.empty
+            case result: Value.RBulkString => decodeDouble(result)
+            case _                         => Option.empty
+          }
+      }
+    )
+  }
+
+  override def pfMerge(dest: I, sources: NonEmptyList[I]): F[Boolean] = {
+    val encodedDest = encode(dest)
+    val encodedSources = sources.map(encode)
+    val args = NonEmptyList(toBS("PFMERGE"), encodedDest :: encodedSources.toList)
+    expect(
+      router.send(args, Some(encodedDest)),
+      {
+        case simple: Value.RString => simple.value == "OK"
+      }
+    )
+  }
+
+  override def mSetNx(pairs: NonEmptyList[(I, I)]): F[Boolean] = {
+    val encodedPairs = pairs.map { case (k, v) => (encode(k), encode(v)) }
+    val firstKey = encodedPairs.head._1
+    val args = NonEmptyList(
+      toBS("MSETNX"),
+      encodedPairs.toList.flatMap { case (k, v) => List(k, v) }
+    )
+    expect(
+      router.send(args, Some(firstKey)),
+      {
+        case number: Value.RLong => number.value != 0
+      }
+    )
+  }
+
+  private def setCardArgs(command: String, keys: NonEmptyList[I], limit: Option[Long]): (NonEmptyList[Value.RBulkString], Value.RBulkString) = {
+    val encodedKeys = keys.map(encode)
+    val base = NonEmptyList(
+      toBS(command),
+      toBS(keys.length.toString) :: encodedKeys.toList
+    )
+    val args = limit.fold(base)(l => base :+ toBS("LIMIT") :+ toBS(l.toString))
+    (args, encodedKeys.head)
+  }
+
+  override def sInterCard(keys: NonEmptyList[I], limit: Option[Long] = None): F[Long] = {
+    val (args, firstKey) = setCardArgs("SINTERCARD", keys, limit)
+    expect(
+      router.send(args, Some(firstKey)),
+      {
+        case number: Value.RLong => number.value
+      }
+    )
+  }
+
+  override def hRandField(key: I): F[Option[O]] = {
+    val encodedKey = encode(key)
+    expect(
+      router.send(NonEmptyList.of(toBS("HRANDFIELD"), encodedKey), Some(encodedKey)),
+      {
+        case Value.RNull               => Option.empty
+        case result: Value.RBulkString => decoder.decode(result).toOption
+      }
+    )
+  }
+
+  override def hRandFieldCount(key: I, count: Long): F[List[O]] = {
+    val encodedKey = encode(key)
+    expect(
+      router.send(
+        NonEmptyList.of(toBS("HRANDFIELD"), encodedKey, toBS(count.toString)),
+        Some(encodedKey)
+      ),
+      {
+        case Value.RArray(items) => decodeList(items)
+        case Value.RNull         => List.empty
+      }
+    )
+  }
+
+  override def hRandFieldCountWithValues(key: I, count: Long): F[List[(O, O)]] = {
+    val encodedKey = encode(key)
+    expect(
+      router.send(
+        NonEmptyList.of(toBS("HRANDFIELD"), encodedKey, toBS(count.toString), toBS("WITHVALUES")),
+        Some(encodedKey)
+      ),
+      {
+        case Value.RArray(items) =>
+          val bulkStrings = items.collect { case result: Value.RBulkString => result }
+          bulkStrings.grouped(2).toList.flatMap {
+            case List(field, value) =>
+              (decoder.decode(field).toOption, decoder.decode(value).toOption) match {
+                case (Some(f), Some(v)) => Some((f, v))
+                case _                  => None
+              }
+            case _ => None
+          }
+      }
+    )
+  }
+
+  override def copy(source: I, dest: I, opts: CopyOptions = CopyOptions()): F[Boolean] = {
+    val encodedSource = encode(source)
+    val encodedDest = encode(dest)
+    val base = NonEmptyList.of(toBS("COPY"), encodedSource, encodedDest)
+    val withDb = opts.db.fold(base)(db => base :+ toBS("DB") :+ toBS(db.toString))
+    val args = if (opts.replace) withDb :+ toBS("REPLACE") else withDb
+    expect(
+      router.send(args, Some(encodedSource)),
+      {
+        case number: Value.RLong => number.value != 0
+      }
+    )
+  }
+
+  override def scriptLoad(script: I): F[String] = {
+    expect(
+      router.send(NonEmptyList.of(toBS("SCRIPT"), toBS("LOAD"), encode(script)), None),
+      {
+        case result: Value.RBulkString => new String(result.value, "US-ASCII")
+      }
+    )
+  }
+
+  override def lcs(key1: I, key2: I): F[O] = {
+    val encodedKey1 = encode(key1)
+    expectDecoded(
+      router.send(NonEmptyList.of(toBS("LCS"), encodedKey1, encode(key2)), Some(encodedKey1))
+    )
+  }
+
+  override def lcsLen(key1: I, key2: I): F[Long] = {
+    val encodedKey1 = encode(key1)
+    expect(
+      router.send(NonEmptyList.of(toBS("LCS"), encodedKey1, encode(key2), toBS("LEN")), Some(encodedKey1)),
+      {
+        case number: Value.RLong => number.value
+      }
+    )
   }
 
   // --- Connection commands ---

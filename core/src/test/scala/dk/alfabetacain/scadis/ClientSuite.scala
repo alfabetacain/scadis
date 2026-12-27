@@ -1139,4 +1139,239 @@ class ClientSuite extends CatsEffectSuite {
       }
     }
   }
+
+  // --- Quick-win command tests ---
+
+  test("SORT_RO basic") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("sort-ro")
+      for {
+        _      <- client.lPushMany(key, NonEmptyList.of("3", "1", "2"))
+        sorted <- client.sortRo(key)
+      } yield assertEquals(sorted, List("1", "2", "3"))
+    }
+  }
+
+  test("TIME returns seconds and microseconds") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      for {
+        result <- client.time()
+        (sec, micro) = result
+      } yield {
+        assert(sec > 0, s"Seconds should be positive, got $sec")
+        assert(micro >= 0 && micro < 1000000, s"Microseconds should be 0-999999, got $micro")
+      }
+    }
+  }
+
+  test("INFO returns server info") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      for {
+        full    <- client.info()
+        section <- client.info(Some("server"))
+      } yield {
+        assert(full.nonEmpty, "INFO should return non-empty string")
+        assert(full.contains("redis_version"), "INFO should contain redis_version")
+        assert(section.contains("redis_version"), "INFO server should contain redis_version")
+      }
+    }
+  }
+
+  test("ZMSCORE returns scores for multiple members") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("zmscore")
+      for {
+        _      <- client.zAdd(key, 1.5, "a")
+        _      <- client.zAdd(key, 2.5, "b")
+        scores <- client.zmScore(key, NonEmptyList.of("a", "b", "missing"))
+      } yield {
+        assertEquals(scores, List(Some(1.5), Some(2.5), None))
+      }
+    }
+  }
+
+  test("PFMERGE merges HyperLogLogs") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val dest = randomStr("pfmerge-dest")
+      val src1 = randomStr("pfmerge-src1")
+      val src2 = randomStr("pfmerge-src2")
+      for {
+        _      <- client.pfAdd(src1, "a")
+        _      <- client.pfAdd(src1, "b")
+        _      <- client.pfAdd(src2, "c")
+        result <- client.pfMerge(dest, NonEmptyList.of(src1, src2))
+        count  <- client.pfCount(dest)
+      } yield {
+        assert(result, "PFMERGE should return true")
+        assert(count >= 3, s"Merged HLL should have at least 3 elements, got $count")
+      }
+    }
+  }
+
+  test("MSETNX sets only if none exist") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key1 = randomStr("msetnx-1")
+      val key2 = randomStr("msetnx-2")
+      for {
+        first  <- client.mSetNx(NonEmptyList.of((key1, "v1"), (key2, "v2")))
+        second <- client.mSetNx(NonEmptyList.of((key1, "v1x"), (key2, "v2x")))
+        v1     <- client.get(key1)
+        v2     <- client.get(key2)
+      } yield {
+        assert(first, "First MSETNX should succeed")
+        assert(!second, "Second MSETNX should fail (keys exist)")
+        assertEquals(v1, Some("v1"))
+        assertEquals(v2, Some("v2"))
+      }
+    }
+  }
+
+  test("SINTERCARD returns intersection cardinality") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key1 = randomStr("sintercard-1")
+      val key2 = randomStr("sintercard-2")
+      for {
+        _   <- client.sAddMany(key1, NonEmptyList.of("a", "b", "c", "d"))
+        _   <- client.sAddMany(key2, NonEmptyList.of("b", "c", "e"))
+        card <- client.sInterCard(NonEmptyList.of(key1, key2))
+      } yield assertEquals(card, 2L)
+    }
+  }
+
+  test("SINTERCARD with LIMIT") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key1 = randomStr("sintercard-limit-1")
+      val key2 = randomStr("sintercard-limit-2")
+      for {
+        _   <- client.sAddMany(key1, NonEmptyList.of("a", "b", "c", "d", "e"))
+        _   <- client.sAddMany(key2, NonEmptyList.of("a", "b", "c", "d", "e"))
+        card <- client.sInterCard(NonEmptyList.of(key1, key2), limit = Some(3))
+      } yield assertEquals(card, 3L)
+    }
+  }
+
+  test("HRANDFIELD returns a random field") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("hrandfield")
+      for {
+        _     <- client.hSet(key, "field1", "value1")
+        field <- client.hRandField(key)
+        empty <- client.hRandField(randomStr("empty"))
+      } yield {
+        assert(field.isDefined, "HRANDFIELD should return a field")
+        assertEquals(field.get, "field1")
+        assertEquals(empty, None)
+      }
+    }
+  }
+
+  test("HRANDFIELD with count returns multiple fields") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("hrandfield-count")
+      for {
+        _      <- client.hSetMany(key, NonEmptyList.of(("f1", "v1"), ("f2", "v2"), ("f3", "v3")))
+        fields <- client.hRandFieldCount(key, 2)
+      } yield {
+        assertEquals(fields.size, 2)
+        assert(fields.toSet.subsetOf(Set("f1", "f2", "f3")), "All fields should be from the hash")
+      }
+    }
+  }
+
+  test("HRANDFIELD with WITHVALUES returns field-value pairs") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("hrandfield-wv")
+      for {
+        _     <- client.hSetMany(key, NonEmptyList.of(("f1", "v1"), ("f2", "v2")))
+        pairs <- client.hRandFieldCountWithValues(key, 2)
+      } yield {
+        assertEquals(pairs.size, 2)
+        assert(pairs.toSet.subsetOf(Set(("f1", "v1"), ("f2", "v2"))), "Pairs should match hash contents")
+      }
+    }
+  }
+
+  test("COPY copies a key") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val source = randomStr("copy-src")
+      val dest   = randomStr("copy-dest")
+      for {
+        _      <- client.set(source, "hello")
+        copied <- client.copy(source, dest)
+        value  <- client.get(dest)
+      } yield {
+        assert(copied, "COPY should return true")
+        assertEquals(value, Some("hello"))
+      }
+    }
+  }
+
+  test("COPY with REPLACE overwrites existing key") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val source = randomStr("copy-replace-src")
+      val dest   = randomStr("copy-replace-dest")
+      for {
+        _       <- client.set(source, "new")
+        _       <- client.set(dest, "old")
+        noReplace <- client.copy(source, dest)
+        replaced  <- client.copy(source, dest, CopyOptions(replace = true))
+        value     <- client.get(dest)
+      } yield {
+        assert(!noReplace, "COPY without REPLACE should fail when dest exists")
+        assert(replaced, "COPY with REPLACE should succeed")
+        assertEquals(value, Some("new"))
+      }
+    }
+  }
+
+  test("SCRIPT LOAD returns SHA1 digest") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      for {
+        sha <- client.scriptLoad("return 1")
+      } yield {
+        assertEquals(sha.length, 40, "SHA1 should be 40 hex characters")
+        assert(sha.forall(c => c.isDigit || (c >= 'a' && c <= 'f')), "SHA1 should be lowercase hex")
+      }
+    }
+  }
+
+  test("LCS returns longest common subsequence") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key1 = randomStr("lcs-1")
+      val key2 = randomStr("lcs-2")
+      for {
+        _   <- client.set(key1, "ohmytext")
+        _   <- client.set(key2, "mynewtext")
+        lcs <- client.lcs(key1, key2)
+      } yield assertEquals(lcs, "mytext")
+    }
+  }
+
+  test("LCS LEN returns length of longest common subsequence") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key1 = randomStr("lcs-len-1")
+      val key2 = randomStr("lcs-len-2")
+      for {
+        _   <- client.set(key1, "ohmytext")
+        _   <- client.set(key2, "mynewtext")
+        len <- client.lcsLen(key1, key2)
+      } yield assertEquals(len, 6L)
+    }
+  }
 }
