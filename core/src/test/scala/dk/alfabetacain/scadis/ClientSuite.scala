@@ -1021,4 +1021,122 @@ class ClientSuite extends CatsEffectSuite {
       } yield assertEquals(names, List("Alice", "Bob"))
     }
   }
+
+  // --- Scan tests ---
+
+  test("SCAN iterates all keys") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val prefix = randomStr("scan")
+      val keys = (1 to 20).map(i => s"$prefix-$i").toList
+      for {
+        _      <- keys.traverse(k => client.set(k, "value"))
+        found  <- client.scan(ScanOptions(matchPattern = Some(s"$prefix-*"))).compile.toList
+      } yield {
+        assertEquals(found.toSet, keys.toSet)
+      }
+    }
+  }
+
+  test("SCAN with COUNT hint") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val prefix = randomStr("scan-count")
+      val keys = (1 to 50).map(i => s"$prefix-$i").toList
+      for {
+        _      <- keys.traverse(k => client.set(k, "value"))
+        found  <- client.scan(ScanOptions(
+          matchPattern = Some(s"$prefix-*"),
+          count = Some(10)
+        )).compile.toList
+      } yield {
+        assertEquals(found.toSet, keys.toSet)
+      }
+    }
+  }
+
+  test("SCAN empty result") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val prefix = randomStr("scan-empty")
+      for {
+        found <- client.scan(ScanOptions(matchPattern = Some(s"$prefix-*"))).compile.toList
+      } yield assertEquals(found, List.empty)
+    }
+  }
+
+  test("HSCAN iterates hash fields") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("hscan")
+      val fields = (1 to 20).map(i => (s"field-$i", s"value-$i")).toList
+      for {
+        _      <- client.hSetMany(key, NonEmptyList.fromListUnsafe(fields))
+        found  <- client.hScan(key).compile.toList
+      } yield {
+        assertEquals(found.toSet, fields.toSet)
+      }
+    }
+  }
+
+  test("HSCAN with MATCH pattern") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("hscan-match")
+      for {
+        _ <- client.hSetMany(key, NonEmptyList.of(
+          ("name:first", "Alice"),
+          ("name:last", "Smith"),
+          ("age", "30")
+        ))
+        found <- client.hScan(key, ScanOptions(matchPattern = Some("name:*"))).compile.toList
+      } yield {
+        assertEquals(found.toSet, Set(("name:first", "Alice"), ("name:last", "Smith")))
+      }
+    }
+  }
+
+  test("SSCAN iterates set members") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("sscan")
+      val members = (1 to 20).map(i => s"member-$i").toList
+      for {
+        _      <- client.sAddMany(key, NonEmptyList.fromListUnsafe(members))
+        found  <- client.sScan(key).compile.toList
+      } yield {
+        assertEquals(found.toSet, members.toSet)
+      }
+    }
+  }
+
+  test("ZSCAN iterates sorted set with scores") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("zscan")
+      for {
+        _ <- client.zAdd(key, 1.0, "a")
+        _ <- client.zAdd(key, 2.0, "b")
+        _ <- client.zAdd(key, 3.0, "c")
+        found <- client.zScan(key).compile.toList
+      } yield {
+        assertEquals(found.toSet, Set(("a", 1.0), ("b", 2.0), ("c", 3.0)))
+      }
+    }
+  }
+
+  test("ZSCAN with MATCH pattern") {
+    val redis = redisFixture()
+    connection(redis, false).use { client =>
+      val key = randomStr("zscan-match")
+      for {
+        _ <- client.zAdd(key, 1.0, "user:1")
+        _ <- client.zAdd(key, 2.0, "user:2")
+        _ <- client.zAdd(key, 3.0, "post:1")
+        found <- client.zScan(key, ScanOptions(matchPattern = Some("user:*"))).compile.toList
+      } yield {
+        assertEquals(found.toSet, Set(("user:1", 1.0), ("user:2", 2.0)))
+      }
+    }
+  }
 }

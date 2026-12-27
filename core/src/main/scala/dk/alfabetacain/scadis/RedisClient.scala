@@ -2,12 +2,14 @@ package dk.alfabetacain.scadis
 
 import cats.data.NonEmptyList
 import cats.effect.kernel.Sync
+import cats.syntax.all._
 import dk.alfabetacain.scadis.Client.KillClientFilter
 import dk.alfabetacain.scadis.Util.expect
 import dk.alfabetacain.scadis.Util.toBS
 import dk.alfabetacain.scadis.codec.Decoder
 import dk.alfabetacain.scadis.codec.Encoder
 import dk.alfabetacain.scadis.parser.Value
+import fs2.Stream
 
 // --- Command option types ---
 
@@ -91,6 +93,17 @@ case class SortOptions[I](
     get: List[I] = Nil,
     order: SortOrder = SortOrder.Asc,
     alpha: Boolean = false
+)
+
+/**
+ * Options for SCAN/HSCAN/SSCAN/ZSCAN. `matchPattern` filters elements
+ * server-side (glob-style). `count` is a hint for how many elements
+ * to return per batch. `keyType` only applies to SCAN (not HSCAN/SSCAN/ZSCAN).
+ */
+case class ScanOptions[I](
+    matchPattern: Option[I] = None,
+    count: Option[Long] = None,
+    keyType: Option[String] = None
 )
 
 /**
@@ -365,6 +378,32 @@ trait RedisClient[F[_], I, O] {
    * of elements stored.
    */
   def sortStore(key: I, dest: I, opts: SortOptions[I] = SortOptions()): F[Long]
+
+  // --- Scan commands ---
+
+  /**
+   * SCAN — incrementally iterate over all keys matching the options.
+   * Returns a stream that handles cursor pagination internally.
+   * In cluster mode, scans only the node that receives the command.
+   */
+  def scan(opts: ScanOptions[I] = ScanOptions()): Stream[F, O]
+
+  /**
+   * HSCAN — incrementally iterate over hash field-value pairs.
+   * Returns a stream of (field, value) tuples.
+   */
+  def hScan(key: I, opts: ScanOptions[I] = ScanOptions()): Stream[F, (O, O)]
+
+  /**
+   * SSCAN — incrementally iterate over set members.
+   */
+  def sScan(key: I, opts: ScanOptions[I] = ScanOptions()): Stream[F, O]
+
+  /**
+   * ZSCAN — incrementally iterate over sorted set member-score pairs.
+   * Returns a stream of (member, score) tuples.
+   */
+  def zScan(key: I, opts: ScanOptions[I] = ScanOptions()): Stream[F, (O, Double)]
 
   // --- Connection commands ---
 
@@ -1734,6 +1773,81 @@ private[scadis] class RedisClientImpl[F[_]: Sync, I, O](
         case number: Value.RLong => number.value
       }
     )
+  }
+
+  // --- Scan commands ---
+
+  private def scanArgs(
+      command: String,
+      key: Option[Value.RBulkString],
+      cursor: Long,
+      opts: ScanOptions[I]
+  ): NonEmptyList[Value.RBulkString] = {
+    val base = key match {
+      case Some(k) => NonEmptyList.of(toBS(command), k, toBS(cursor.toString))
+      case None    => NonEmptyList.of(toBS(command), toBS(cursor.toString))
+    }
+    val withMatch = opts.matchPattern.fold(base)(m => base :+ toBS("MATCH") :+ encode(m))
+    val withCount = opts.count.fold(withMatch)(c => withMatch :+ toBS("COUNT") :+ toBS(c.toString))
+    opts.keyType.fold(withCount)(t => withCount :+ toBS("TYPE") :+ toBS(t))
+  }
+
+  /**
+   * Unfolds a cursor-based scan into a stream. The cursor starts at 0;
+   * each step sends one SCAN command and emits the returned batch.
+   * When Redis returns cursor 0, the current batch is emitted and the
+   * stream terminates on the next step.
+   */
+  private def scanStream[A](
+      command: String,
+      key: Option[Value.RBulkString],
+      opts: ScanOptions[I],
+      decode: List[Value] => List[A]
+  ): Stream[F, A] = {
+    Stream
+      .unfoldEval(Option(0L)) {
+        case None => Sync[F].pure(None)
+        case Some(cursor) =>
+          expect(
+            router.send(scanArgs(command, key, cursor, opts), key),
+            { case Value.RArray(List(nextCursor: Value.RBulkString, Value.RArray(items))) =>
+              val next = new String(nextCursor.value, "US-ASCII").toLong
+              (next, decode(items))
+            }
+          ).map { case (nextCursor, items) =>
+            val nextState = if (nextCursor == 0) None else Some(nextCursor)
+            Some((items, nextState))
+          }
+      }
+      .flatMap(Stream.emits)
+  }
+
+  override def scan(opts: ScanOptions[I] = ScanOptions()): Stream[F, O] =
+    scanStream("SCAN", None, opts, decodeList)
+
+  override def hScan(key: I, opts: ScanOptions[I] = ScanOptions()): Stream[F, (O, O)] = {
+    val encodedKey = encode(key)
+    scanStream("HSCAN", Some(encodedKey), opts, { items =>
+      val bulkStrings = items.collect { case result: Value.RBulkString => result }
+      bulkStrings.grouped(2).toList.flatMap {
+        case List(field, value) =>
+          (decoder.decode(field).toOption, decoder.decode(value).toOption) match {
+            case (Some(f), Some(v)) => Some((f, v))
+            case _                  => None
+          }
+        case _ => None
+      }
+    })
+  }
+
+  override def sScan(key: I, opts: ScanOptions[I] = ScanOptions()): Stream[F, O] = {
+    val encodedKey = encode(key)
+    scanStream("SSCAN", Some(encodedKey), opts, decodeList)
+  }
+
+  override def zScan(key: I, opts: ScanOptions[I] = ScanOptions()): Stream[F, (O, Double)] = {
+    val encodedKey = encode(key)
+    scanStream("ZSCAN", Some(encodedKey), opts, decodeScorePairs)
   }
 
   // --- Connection commands ---

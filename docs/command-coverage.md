@@ -5,8 +5,8 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 ## Summary
 
 - **Total Redis 8.12 commands:** 487
-- **Implemented:** 125 public methods on `RedisClient` trait
-- **Remaining:** ~362 commands (many are subcommand variants of already-implemented commands)
+- **Implemented:** 129 public methods on `RedisClient` trait
+- **Remaining:** ~358 commands (many are subcommand variants of already-implemented commands)
 
 ## Implemented commands by category
 
@@ -36,6 +36,9 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 
 ### Sort (2 methods)
 `sort` (with `SortOptions`: BY/LIMIT/GET/ASC/DESC/ALPHA), `sortStore`
+
+### Scan (4 methods)
+`scan`, `hScan`, `sScan`, `zScan` — all return `fs2.Stream` with automatic cursor pagination. Options via `ScanOptions` (MATCH/COUNT/TYPE).
 
 ### Connection (4 methods)
 `ping`, `echo`, `select`, `clientId`, `killClient`
@@ -94,11 +97,6 @@ Last updated: after Category 1-5 implementation + typed exceptions + ip4s refact
 `EVAL`, `EVALSHA`, `SCRIPT LOAD`, `SCRIPT EXISTS`, `SCRIPT FLUSH`
 
 **Reason:** Script text as argument, SHA1 digest handling. Moderate complexity.
-
-### Scan family
-`SCAN`, `HSCAN`, `SSCAN`, `ZSCAN`
-
-**Reason:** Cursor-based iteration. Returns (cursor, elements) tuple. Need to design iteration API (streaming vs manual cursor).
 
 ### Sort (remaining)
 `SORT_RO`
