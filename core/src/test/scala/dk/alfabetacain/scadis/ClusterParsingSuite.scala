@@ -1,5 +1,6 @@
 package dk.alfabetacain.scadis
 
+import com.comcast.ip4s.*
 import dk.alfabetacain.scadis.Cluster.{crc16, keyToSlot, parseNode, parseSlot, Node, Slot, SlotMap}
 import dk.alfabetacain.scadis.ClusterClient.{AskMatch, MovedMatch}
 import dk.alfabetacain.scadis.parser.Value
@@ -46,8 +47,8 @@ class ClusterParsingSuite extends FunSuite {
     MovedMatch.unapply(err) match {
       case Some(moved) =>
         assertEquals(moved.hash, 3999)
-        assertEquals(moved.host, Some("127.0.0.1"))
-        assertEquals(moved.port, 6381)
+        assertEquals(moved.host, Some(ip"127.0.0.1"))
+        assertEquals(moved.port, port"6381")
       case None => fail("Expected MOVED to parse")
     }
   }
@@ -57,8 +58,8 @@ class ClusterParsingSuite extends FunSuite {
     MovedMatch.unapply(err) match {
       case Some(moved) =>
         assertEquals(moved.hash, 1234)
-        assertEquals(moved.host, Some("[::1]"))
-        assertEquals(moved.port, 6379)
+        assertEquals(moved.host, Some(ip"::1"))
+        assertEquals(moved.port, port"6379")
       case None => fail("Expected MOVED to parse")
     }
   }
@@ -69,7 +70,7 @@ class ClusterParsingSuite extends FunSuite {
       case Some(moved) =>
         assertEquals(moved.hash, 0)
         assertEquals(moved.host, None)
-        assertEquals(moved.port, 6379)
+        assertEquals(moved.port, port"6379")
       case None => fail("Expected MOVED to parse")
     }
   }
@@ -94,8 +95,8 @@ class ClusterParsingSuite extends FunSuite {
     AskMatch.unapply(err) match {
       case Some(ask) =>
         assertEquals(ask.hash, 3999)
-        assertEquals(ask.host, Some("127.0.0.1"))
-        assertEquals(ask.port, 6381)
+        assertEquals(ask.host, Some(ip"127.0.0.1"))
+        assertEquals(ask.port, port"6381")
       case None => fail("Expected ASK to parse")
     }
   }
@@ -105,8 +106,8 @@ class ClusterParsingSuite extends FunSuite {
     AskMatch.unapply(err) match {
       case Some(ask) =>
         assertEquals(ask.hash, 1234)
-        assertEquals(ask.host, Some("[::1]"))
-        assertEquals(ask.port, 6379)
+        assertEquals(ask.host, Some(ip"::1"))
+        assertEquals(ask.port, port"6379")
       case None => fail("Expected ASK to parse")
     }
   }
@@ -117,7 +118,7 @@ class ClusterParsingSuite extends FunSuite {
       case Some(ask) =>
         assertEquals(ask.hash, 0)
         assertEquals(ask.host, None)
-        assertEquals(ask.port, 6379)
+        assertEquals(ask.port, port"6379")
       case None => fail("Expected ASK to parse")
     }
   }
@@ -154,7 +155,7 @@ class ClusterParsingSuite extends FunSuite {
       case Some(slot) =>
         assertEquals(slot.start, 0)
         assertEquals(slot.end, 5460)
-        assertEquals(slot.master.port, 7000)
+        assertEquals(slot.master.port, port"7000")
         assertEquals(slot.master.nodeId, "master-id")
         assertEquals(slot.replicas, List.empty)
       case None => fail("Expected slot to parse")
@@ -172,9 +173,9 @@ class ClusterParsingSuite extends FunSuite {
     parseSlot(input) match {
       case Some(slot) =>
         assertEquals(slot.replicas.size, 2)
-        assertEquals(slot.replicas.head.port, 7001)
+        assertEquals(slot.replicas.head.port, port"7001")
         assertEquals(slot.replicas.head.nodeId, "replica-1")
-        assertEquals(slot.replicas(1).port, 7002)
+        assertEquals(slot.replicas(1).port, port"7002")
       case None => fail("Expected slot to parse")
     }
   }
@@ -205,15 +206,15 @@ class ClusterParsingSuite extends FunSuite {
     parseNode(input) match {
       case Some(node) =>
         assertEquals(node.host, None)
-        assertEquals(node.port, 7000)
+        assertEquals(node.port, port"7000")
       case None => fail("Expected node to parse")
     }
   }
 
   // === SlotMap O(1) lookup ===
 
-  private val masterA = Node(com.comcast.ip4s.Host.fromString("127.0.0.1"), 7000, "master-a")
-  private val masterB = Node(com.comcast.ip4s.Host.fromString("127.0.0.1"), 7001, "master-b")
+  private val masterA = Node(Some(ip"127.0.0.1"), port"7000", "master-a")
+  private val masterB = Node(Some(ip"127.0.0.1"), port"7001", "master-b")
 
   test("SlotMap: empty map returns None for all slots") {
     val sm = SlotMap.empty

@@ -11,6 +11,7 @@ import cats.effect.std.Supervisor
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import com.comcast.ip4s.Host
+import com.comcast.ip4s.Port
 import com.comcast.ip4s.SocketAddress
 import dk.alfabetacain.scadis.Cluster.{parseSlot, Node, SlotMap}
 import dk.alfabetacain.scadis.Util.toBS
@@ -37,7 +38,7 @@ class ClusterImpl[F[_]: Async: Parallel: Logger: Network](
 
   private def addressForNode(node: Node): SocketAddress[Host] = {
     node.host
-      .flatMap(host => SocketAddress.fromString(s"$host:${node.port}"))
+      .map(host => SocketAddress(host, node.port))
       .getOrElse(mainAddress)
   }
 
@@ -227,7 +228,7 @@ object Cluster {
     }
   }
 
-  final case class Node(host: Option[Host], port: Int, nodeId: String)
+  final case class Node(host: Option[Host], port: Port, nodeId: String)
   final case class Slot(start: Int, end: Int, master: Node, replicas: List[Node])
 
   /**
@@ -274,15 +275,23 @@ object Cluster {
       case hostEntry :: portEntry :: node :: _ =>
         val host = Option(hostEntry).collect { case bs: Value.RBulkString => bs }
           .flatMap(bs => Codec.utf8Codec.decode(bs).toOption)
+          .map(stripBrackets)
           .flatMap(host => Host.fromString(host))
         for {
-          port <- Option(portEntry).collect { case l: Value.RLong => l.value.toInt }
+          portInt <- Option(portEntry).collect { case l: Value.RLong => l.value.toInt }
+          port    <- Port.fromInt(portInt)
           nodeIdEntry <- Option(node).collect { case bs: Value.RBulkString => bs }
           nodeId <- Codec.utf8Codec.decode(nodeIdEntry).toOption
-        } yield Node(host, port.toInt, nodeId)
+        } yield Node(host, port, nodeId)
 
       case _ => None
     }
+  }
+
+  /** Strips brackets from bracketed IPv6 addresses (e.g. "[::1]" → "::1"). */
+  private def stripBrackets(s: String): String = {
+    if (s.startsWith("[") && s.endsWith("]")) s.substring(1, s.length - 1)
+    else s
   }
 
   private[scadis] def parseSlot(input: Value.RArray): Option[Slot] = {

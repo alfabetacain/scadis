@@ -49,9 +49,6 @@ final class CrossSlotException(message: String) extends ClusterException(message
 /** Too many MOVED/ASK redirects — the slot map may be stale or the cluster is misconfigured. */
 final class TooManyRedirectsException(message: String) extends ClusterException(message)
 
-/** Failed to parse a MOVED or ASK redirect directive. */
-final class RedirectParseException(message: String) extends ClusterException(message)
-
 /** No slot mapping exists for the given slot — the slot map may not be initialized. */
 final class SlotNotFoundException(slot: Int)
     extends ClusterException(s"No slot mapping found for slot $slot")

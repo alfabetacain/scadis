@@ -165,7 +165,7 @@ class ClusterBreakSuite extends CatsEffectSuite {
     SocketAddress.fromString(s"127.0.0.1:$port").get
 
   private def node(port: Int, id: String): Node =
-    Node(Some(ip"127.0.0.1"), port, id)
+    Node(Some(ip"127.0.0.1"), Port.fromInt(port).get, id)
 
   private def allSlotsTo(n: Node): SlotMap =
     SlotMap.fromSlots(List(Slot(0, Cluster.HashSlotCount - 1, n, List.empty)))
@@ -178,7 +178,7 @@ class ClusterBreakSuite extends CatsEffectSuite {
         Value.RLong(end.toLong),
         Value.RArray(List(
           Value.RBulkString(n.host.map(_.toString).getOrElse("").getBytes(StandardCharsets.US_ASCII)),
-          Value.RLong(n.port.toLong),
+          Value.RLong(n.port.value.toLong),
           Value.RBulkString(n.nodeId.getBytes(StandardCharsets.US_ASCII))
         ))
       ))

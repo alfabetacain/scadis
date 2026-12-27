@@ -6,6 +6,7 @@ import cats.effect.kernel.Async
 import cats.effect.kernel.Resource
 import cats.syntax.all.*
 import com.comcast.ip4s.Host
+import com.comcast.ip4s.Port
 import com.comcast.ip4s.SocketAddress
 import dk.alfabetacain.scadis.codec.Decoder
 import dk.alfabetacain.scadis.codec.Encoder
@@ -77,11 +78,9 @@ private[scadis] class ClusterRouter[F[_]: Async](
             case Right(sendResult) =>
               sendResult match {
                 case ClusterClient.MovedMatch(moved) =>
-                  val newAddressString = s"${moved.host.getOrElse(mainAddress.host.toString())}:${moved.port}"
-                  Async[F].fromOption(
-                    SocketAddress.fromString(newAddressString),
-                    new RedirectParseException(s"Could not parse MOVED: $moved")
-                  ).flatMap(newAddress => rawToAddress(arguments, Some(newAddress)))
+                  val host = moved.host.getOrElse(mainAddress.host)
+                  val newAddress = SocketAddress(host, moved.port)
+                  rawToAddress(arguments, Some(newAddress))
                 case ClusterClient.AskMatch(ask) if redirectsLeft > 0 =>
                   handleAsk(ask, arguments, mainAddress.host, redirectsLeft)
                 case ClusterClient.AskMatch(ask) =>
@@ -115,23 +114,19 @@ private[scadis] class ClusterRouter[F[_]: Async](
       fallbackHost: Host,
       redirectsLeft: Int
   ): F[Value] = {
-    val newAddressString = s"${ask.host.getOrElse(fallbackHost.toString)}:${ask.port}"
-    Async[F].fromOption(
-      SocketAddress.fromString(newAddressString),
-      new RedirectParseException(s"Could not parse ASK: $ask")
-    ).flatMap { newAddress =>
-      def sendWithRetry(attemptsLeft: Int): F[Value] =
-        cluster.getConnectionFromAddress(newAddress).flatMap { conn =>
-          conn.sendAsking(arguments).attempt.flatMap {
-            case Left(_: ConnectionClosedException) if attemptsLeft > 0 =>
-              sendWithRetry(attemptsLeft - 1)
-            case Left(e) => Async[F].raiseError(e)
-            case Right(result) =>
-              handleMoved(result, newAddress, arguments, redirectsLeft - 1)
-          }
+    val host = ask.host.getOrElse(fallbackHost)
+    val newAddress = SocketAddress(host, ask.port)
+    def sendWithRetry(attemptsLeft: Int): F[Value] =
+      cluster.getConnectionFromAddress(newAddress).flatMap { conn =>
+        conn.sendAsking(arguments).attempt.flatMap {
+          case Left(_: ConnectionClosedException) if attemptsLeft > 0 =>
+            sendWithRetry(attemptsLeft - 1)
+          case Left(e) => Async[F].raiseError(e)
+          case Right(result) =>
+            handleMoved(result, newAddress, arguments, redirectsLeft - 1)
         }
-      sendWithRetry(attemptsLeft = 1)
-    }
+      }
+    sendWithRetry(attemptsLeft = 1)
   }
 
   private def handleMoved(
@@ -142,13 +137,9 @@ private[scadis] class ClusterRouter[F[_]: Async](
   ): F[Value] = {
     sendResult match {
       case ClusterClient.MovedMatch(moved) if redirectsLeft > 0 =>
-        val newAddressString = s"${moved.host.getOrElse(usedAddress.host.toString())}:${moved.port}"
-        Async[F].fromOption(
-          SocketAddress.fromString(newAddressString),
-          new RedirectParseException(
-            s"Could not parse socket address from moved instruction. Instruction = $moved, attempted parsing '$newAddressString'"
-          )
-        ).flatMap(newAddress => rawToAddress(arguments, Some(newAddress), redirectsLeft - 1))
+        val host = moved.host.getOrElse(usedAddress.host)
+        val newAddress = SocketAddress(host, moved.port)
+        rawToAddress(arguments, Some(newAddress), redirectsLeft - 1)
       case ClusterClient.MovedMatch(moved) =>
         Async[F].raiseError(
           new TooManyRedirectsException(
@@ -185,11 +176,17 @@ object ClusterClient {
 
   final case class Config(autoReconnect: Boolean)
 
-  private[scadis] final case class Moved(hash: Int, host: Option[String], port: Int)
+  private[scadis] final case class Moved(hash: Int, host: Option[Host], port: Port)
 
   private[scadis] object MovedMatch {
 
     import cats.parse.{Numbers, Parser}
+
+    /** Strips brackets from bracketed IPv6 addresses (e.g. "[::1]" → "::1"). */
+    private def stripBrackets(s: String): String = {
+      if (s.startsWith("[") && s.endsWith("]")) s.substring(1, s.length - 1)
+      else s
+    }
 
     /** Parses Redis MOVED errors: "MOVED <slot> <host>:<port>". */
     private val movedParser: Parser[Moved] = {
@@ -198,10 +195,12 @@ object ClusterClient {
         val colonIdx = addr.lastIndexOf(':')
         if (colonIdx < 0) None
         else {
-          val host = addr.substring(0, colonIdx)
-          addr.substring(colonIdx + 1).toIntOption.map { port =>
-            Moved(hash, Option(host).filter(_.nonEmpty), port)
-          }
+          val hostStr = stripBrackets(addr.substring(0, colonIdx))
+          val portStr = addr.substring(colonIdx + 1)
+          for {
+            host <- if (hostStr.nonEmpty) Host.fromString(hostStr).map(Some(_)) else Some(None)
+            port <- Port.fromString(portStr)
+          } yield Moved(hash, host, port)
         }
       }
     }
@@ -219,6 +218,12 @@ object ClusterClient {
 
     import cats.parse.{Numbers, Parser}
 
+    /** Strips brackets from bracketed IPv6 addresses (e.g. "[::1]" → "::1"). */
+    private def stripBrackets(s: String): String = {
+      if (s.startsWith("[") && s.endsWith("]")) s.substring(1, s.length - 1)
+      else s
+    }
+
     /** Parses Redis ASK errors: "ASK <slot> <host>:<port>". */
     private val askParser: Parser[Moved] = {
       val prefix = Parser.string("ASK ") *> Numbers.bigInt.map(_.toInt) <* Parser.char(' ')
@@ -226,10 +231,12 @@ object ClusterClient {
         val colonIdx = addr.lastIndexOf(':')
         if (colonIdx < 0) None
         else {
-          val host = addr.substring(0, colonIdx)
-          addr.substring(colonIdx + 1).toIntOption.map { port =>
-            Moved(hash, Option(host).filter(_.nonEmpty), port)
-          }
+          val hostStr = stripBrackets(addr.substring(0, colonIdx))
+          val portStr = addr.substring(colonIdx + 1)
+          for {
+            host <- if (hostStr.nonEmpty) Host.fromString(hostStr).map(Some(_)) else Some(None)
+            port <- Port.fromString(portStr)
+          } yield Moved(hash, host, port)
         }
       }
     }
